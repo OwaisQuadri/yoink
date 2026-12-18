@@ -12,11 +12,11 @@ final class FrameFetcher {
         const timer = setTimeout(abort, timeout);
         window.addEventListener(requestID, abort);
         try {
-            let response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal });
+            let response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal, yoinkProbe: true });
             const isHiddenRange = isPrefixSample && response.status === 206 && !response.headers.has('content-range');
             if (isHiddenRange) {
                 response.body?.cancel().catch(() => {});
-                response = await fetch(url, { headers: {}, signal: controller.signal });
+                response = await fetch(url, { headers: {}, signal: controller.signal, yoinkProbe: true });
             }
             if ((isHiddenRange || !range) && response.ok && response.status !== 200) {
                 controller.abort();

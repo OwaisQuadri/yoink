@@ -194,6 +194,8 @@ enum Downloader {
     }
 
     static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+        let headers = isProbe || media.fetcher == nil ? media.requestHeaders(for: url) : [:]
+        if isProbe { media.probeAccess?.record(url, cookie: headers["Cookie"]) }
         if let fetcher = media.fetcher {
             var lastError: Error = YoinkError.downloadFailed("Download failed")
             for attempt in 0..<(isProbe ? 1 : 3) {
@@ -215,7 +217,7 @@ enum Downloader {
             }
             throw lastError
         }
-        let (data, response) = try await fetch(url, headers: media.requestHeaders(for: url), range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, isSample: isSample, fileSize: fileSize)
+        let (data, response) = try await fetch(url, headers: headers, range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, isSample: isSample, fileSize: fileSize)
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
         return (data, total, response.statusCode == 206)
     }
@@ -225,6 +227,7 @@ enum Downloader {
         var media = media
         switch media.kind {
         case .hls:
+            if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
             let selection = try await resolveHLS(media, isProbe: true)
             guard let first = selection.video.segments.first else { throw YoinkError.noVideo }
             let range = first.byteRange?.prefix(2) ?? 0..<2
