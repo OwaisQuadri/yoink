@@ -38,6 +38,92 @@ struct SnifferSourceTests {
         #expect(media.subtitles.map(\.language) == ["es"])
     }
 
+    @Test func playbackUpgradesThePreviewToHLSAndAddsCaptions() async throws {
+        let sniffer = Sniffer()
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none" src="preview.mp4"></video>
+            <script>
+            document.querySelector('video').play = async function () {
+                await new Promise(resolve => setTimeout(resolve, 60));
+                this.insertAdjacentHTML('beforeend', '<source src="main.m3u8"><track kind="captions" src="main.vtt" srclang="en">');
+            };
+            window.fetch = async url => url.endsWith('main.m3u8')
+                ? new Response('#EXTM3U\\n#EXTINF:1,\\nmain.ts\\n#EXT-X-ENDLIST')
+                : new Response(new Uint8Array(16));
+            </script>
+            """, using: sniffer)
+
+        #expect(media.url.lastPathComponent == "main.m3u8")
+        #expect(media.subtitles.map(\.url.lastPathComponent) == ["main.vtt"])
+    }
+
+    @Test func failedProbeKeepsTheVideoSrcReplacementMadeDuringFetch() async throws {
+        let sniffer = Sniffer()
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none" src="expired.mp4"></video>
+            <script>
+            window.fetch = async url => {
+                if (url.endsWith('replacement.mp4')) return new Response(new Uint8Array(16));
+                document.querySelector('video').src = 'replacement.mp4';
+                await new Promise(resolve => setTimeout(resolve, 50));
+                return new Response(null, { status: 403 });
+            };
+            </script>
+            """, using: sniffer)
+
+        #expect(media.url.lastPathComponent == "replacement.mp4")
+    }
+
+    @Test func fourFailedSourcesAndBrowserOnlyDASHDoNotHideThePlayableFile() async throws {
+        let sniffer = Sniffer()
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none">
+                <source src="1.m3u8"><source src="2.m3u8"><source src="3.m3u8"><source src="4.m3u8">
+                <source src="browser.mpd"><source src="selected.mp4">
+            </video>
+            <script>
+            window.fetch = async url => {
+                if (url.endsWith('.m3u8')) return new Response(null, { status: 404 });
+                if (url.endsWith('.mpd')) return new Response('<MPD/>');
+                return new Response(new Uint8Array(16));
+            };
+            </script>
+            """, using: sniffer)
+
+        #expect(media.url.lastPathComponent == "selected.mp4")
+    }
+
+    @Test func rejectedPayloadAfterSuccessfulProbeSavesThePlayableSibling() async throws {
+        let video = try await videoFixture()
+        let sniffer = Sniffer()
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none"><source src="broken.mkv"><source src="working.mkv"></video>
+            <script>
+            const video = Uint8Array.from(atob('\(video.base64EncodedString())'), c => c.charCodeAt(0));
+            window.fetch = async (url, options) => {
+                if (url.endsWith('working.mkv')) return new Response(video);
+                if (options.headers.Range !== 'bytes=0-15') window.isPayloadRequested = true;
+                return new Response(video.slice(0, 16), {
+                    status: 206, headers: { 'Content-Range': `bytes 0-15/${video.length}` }
+                });
+            };
+            </script>
+            """, using: sniffer)
+        try #require(media.url.lastPathComponent == "broken.mkv")
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-sibling-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+
+        let isPayloadRequested = try await sniffer.webView.evaluateJavaScript("window.isPayloadRequested === true")
+        #expect(isPayloadRequested as? Bool == true)
+        let inventory = try await MediaInventory.read(output)
+        #expect(inventory.streams.contains { $0.codec_type == "video" })
+    }
+
     @Test func cancellingAnInFlightBrowserProbeReleasesTheStreamBeforeTimeout() async throws {
         let sniffer = Sniffer()
         defer { sniffer.reset() }
@@ -72,9 +158,7 @@ struct SnifferSourceTests {
     }
 
     @Test func ignoredRangesDoNotTransferTheWholeFileAgainDuringDiscoveryAndSave() async throws {
-        let video = try await MediaCommand.run(Downloader.ffmpegURL, [
-            "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
-        ])
+        let video = try await videoFixture()
         let chunkSize = 256
         let sniffer = Sniffer()
         defer { sniffer.reset() }
@@ -106,6 +190,12 @@ struct SnifferSourceTests {
         #expect((0...chunkSize).contains(overhead))
         let inventory = try await MediaInventory.read(output)
         #expect(inventory.streams.contains { $0.codec_type == "video" })
+    }
+
+    private func videoFixture() async throws -> Data {
+        try await MediaCommand.run(Downloader.ffmpegURL, [
+            "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
+        ])
     }
 
     private func pageURL(_ html: String) throws -> URL {

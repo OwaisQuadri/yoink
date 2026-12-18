@@ -19,6 +19,7 @@ struct FoundMedia {
     var cookies: [HTTPCookie] = []
     var fileLayout: Downloader.FileLayout?
     var hlsSelection: Downloader.HLSSelection?
+    var alternatives: [FoundMedia] = []
 
     func requestHeaders(for target: URL) -> [String: String] {
         var result = headers
@@ -66,11 +67,14 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     private struct Candidate {
         let url: URL
         let kind: FoundMedia.Kind
-        let isSource: Bool
         let page: String
         let documentID: String
         let videoID: String
         let frame: WKFrameInfo
+
+        func isSameVideo(as other: Candidate) -> Bool {
+            !videoID.isEmpty && documentID == other.documentID && videoID == other.videoID
+        }
 
         var score: Int {
             let rank = switch kind {
@@ -148,7 +152,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                     guard let seen = firstSeen else { firstSeen = Date(); continue }
                     guard Date().timeIntervalSince(seen) >= 4 else { continue }
                 }
-                if let media = try await playableMedia(chosen, since: firstFreshCandidate) { return media }
+                if let media = try await playableMedia(chosen, since: firstFreshCandidate, deadline: deadline) { return media }
                 firstFreshCandidate = candidates.count
                 firstSeen = nil
                 lastChange = Date()
@@ -246,49 +250,64 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         webView.load(URLRequest(url: URL(string: "about:blank")!))
     }
 
-    private func playableMedia(_ first: Candidate, since start: Int) async throws -> FoundMedia? {
+    private func playableMedia(_ first: Candidate, since start: Int, deadline: Date) async throws -> FoundMedia? {
+        let settle = ContinuousClock.now + .milliseconds(250)
         var chosen = first
         var tried = Set<URL>()
         var validated: (owner: Candidate, media: FoundMedia)?
-        while tried.count < 4 {
+        repeat {
             tried.insert(chosen.url)
             let beforeProbe = candidates.count
             let media = try await probe(chosen)
+            if ContinuousClock.now < settle { try await Task.sleep(until: settle, clock: .continuous) }
             try Task.checkCancellation()
             if chosen.videoID.isEmpty, let owner = candidates.dropFirst(start).first(where: {
                 $0.documentID == chosen.documentID && $0.url == chosen.url && !$0.videoID.isEmpty
             }) { chosen = owner }
             if let media { validated = (chosen, media) }
-            let isSourceRetry = media == nil && !chosen.videoID.isEmpty
-            let next = best(since: isSourceRetry ? start : beforeProbe, excluding: tried) { candidate in
-                guard candidate.documentID == chosen.documentID else { return false }
-                if chosen.videoID.isEmpty { return media != nil || !candidate.videoID.isEmpty }
-                return candidate.videoID == chosen.videoID && (!isSourceRetry || candidate.isSource)
+            let next = best(since: chosen.videoID.isEmpty ? beforeProbe : start, excluding: tried) { candidate in
+                if chosen.videoID.isEmpty {
+                    return candidate.documentID == chosen.documentID && (media != nil || !candidate.videoID.isEmpty)
+                }
+                return chosen.isSameVideo(as: candidate)
             }
             guard let next, next.score > (validated?.owner.score ?? 0) else { break }
             chosen = next
-        }
+        } while Date() < deadline
         guard var validated else { return nil }
         let owner = validated.owner
         validated.media.subtitles = captions.filter {
             !owner.videoID.isEmpty && $0.documentID == owner.documentID && $0.videoID == owner.videoID
         }.map(\.track)
+        let alternatives = candidates.dropFirst(start).filter { owner.isSameVideo(as: $0) && tried.insert($0.url).inserted }
+        for candidate in alternatives.sorted(by: { $0.score > $1.score }) {
+            var alternative = makeMedia(candidate, cookies: validated.media.cookies)
+            alternative.subtitles = validated.media.subtitles
+            alternative.fetcher = FrameFetcher(webView: webView, frame: candidate.frame)
+            validated.media.alternatives.append(alternative)
+        }
         return validated.media
     }
 
-    private func probe(_ chosen: Candidate) async throws -> FoundMedia? {
+    private func makeMedia(_ chosen: Candidate, cookies: [HTTPCookie]) -> FoundMedia {
         var headers = ["Referer": chosen.page]
         if let page = URL(string: chosen.page), let scheme = page.scheme, let host = page.host {
             headers["Origin"] = "\(scheme)://\(host)"
         }
-        let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-        try Task.checkCancellation()
-        var media = FoundMedia(url: chosen.url, kind: chosen.kind, title: Self.cleanTitle(webView.title ?? ""), headers: headers, cookies: allCookies)
+        var media = FoundMedia(url: chosen.url, kind: chosen.kind, title: Self.cleanTitle(webView.title ?? ""), headers: headers, cookies: cookies)
         media.headers = media.requestHeaders(for: chosen.url)
+        return media
+    }
+
+    private func probe(_ chosen: Candidate) async throws -> FoundMedia? {
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        try Task.checkCancellation()
+        var media = makeMedia(chosen, cookies: cookies)
         do { return try await Downloader.probe(media) } catch {
             try Task.checkCancellation()
             log.error("direct probe failed \(chosen.url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
+        guard chosen.kind != .dash else { return nil }
         media.fetcher = FrameFetcher(webView: webView, frame: chosen.frame)
         do { return try await Downloader.probe(media) } catch {
             try Task.checkCancellation()
@@ -329,7 +348,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         else if observation == "dash" || address.contains(".mpd") { kind = .dash }
         else { kind = .file }
         log.info("candidate \(text, privacy: .public)")
-        candidates.append(Candidate(url: url, kind: kind, isSource: observation == "source", page: body["page"] as? String ?? "", documentID: documentID, videoID: videoID, frame: message.frameInfo))
+        candidates.append(Candidate(url: url, kind: kind, page: body["page"] as? String ?? "", documentID: documentID, videoID: videoID, frame: message.frameInfo))
         if !videoID.isEmpty || kind == .hls { updates?.yield(()) }
     }
 

@@ -113,12 +113,13 @@ final class Store {
                 releaseSniffer()
                 return
             }
-            if media.fetcher == nil { releaseSniffer() }
+            let isSnifferNeeded = media.fetcher != nil || media.alternatives.contains { $0.fetcher != nil }
+            if !isSnifferNeeded { releaseSniffer() }
             if job.state == .finding {
                 job.title = media.title
                 job.state = .downloading
-                await download(job, media: media, folder: folder)
-            } else if media.fetcher != nil {
+                await download(job, media: media, folder: folder, isSnifferNeeded: isSnifferNeeded)
+            } else if isSnifferNeeded {
                 releaseSniffer()
             }
         }
@@ -130,12 +131,12 @@ final class Store {
         startNext()
     }
 
-    private func download(_ job: Job, media: FoundMedia, folder: URL) async {
+    private func download(_ job: Job, media: FoundMedia, folder: URL, isSnifferNeeded: Bool) async {
         let output = Self.freeURL(in: folder, name: media.title)
-        let started = Date()
+        var started = Date()
         do {
             let warning = try await Downloader.save(media, to: output, subtitleChoice: job.subtitleChoice, onAcquired: {
-                if media.fetcher != nil { self.releaseSniffer() }
+                if isSnifferNeeded { self.releaseSniffer() }
             }, onSubtitles: { phase, tracks in
                 if job.state != .cancelled, job.state != .stopping {
                     job.state = .subtitling(phase)
@@ -144,6 +145,7 @@ final class Store {
                     job.secondsLeft = nil
                 }
             }) { fraction in
+                if fraction == 0 { started = Date() }
                 job.fraction = fraction
                 let elapsed = Date().timeIntervalSince(started)
                 job.secondsLeft = fraction > 0.01 ? elapsed / fraction - elapsed : nil

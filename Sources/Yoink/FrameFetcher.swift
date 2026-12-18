@@ -13,37 +13,47 @@ final class FrameFetcher {
         window.addEventListener(requestID, abort);
         try {
             const response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal });
+            if (range && (response.status === 416 || (response.ok && response.status !== 206 && !(response.status === 200 && isPrefixSample)))) {
+                controller.abort();
+                return { isInvalidRange: true };
+            }
             if (response.status !== 200 && response.status !== 206) {
                 controller.abort();
                 throw new Error('status ' + response.status);
             }
-            const contentRange = response.headers.get('content-range') || '';
+            const contentRange = response.headers.get('content-range');
             const contentLength = response.headers.get('content-length');
-            if (expectedContentRange && (response.status !== 206 || contentRange.toLowerCase() !== expectedContentRange ||
-                (contentLength !== null && Number(contentLength) !== rangeLength))) {
-                controller.abort();
-                return { isInvalidRange: true };
-            }
-            const total = contentRange.split('/')[1] || '';
             let bytes;
-            const limit = expectedContentRange ? rangeLength + 1 : sampleSize;
-            if (limit > 0) {
+            if (range) {
+                if (!response.body || (response.status === 206 && (!contentRange || Number(contentLength) > rangeLength))) {
+                    controller.abort();
+                    return { isInvalidRange: true };
+                }
                 reader = response.body.getReader();
-                bytes = new Uint8Array(limit);
+                const limit = response.status === 206 ? rangeLength + 1 : rangeLength;
+                bytes = new Uint8Array(Math.min(limit, (5 << 20) + 1));
                 let count = 0;
                 try {
                     while (count < limit) {
                         const { value, done } = await reader.read();
                         if (done) break;
                         const chunk = value.subarray(0, limit - count);
+                        if (count + chunk.length > bytes.length) {
+                            const expanded = new Uint8Array(Math.min(limit, Math.max(bytes.length * 2, count + chunk.length)));
+                            expanded.set(bytes);
+                            bytes = expanded;
+                        }
                         bytes.set(chunk, count);
                         count += chunk.length;
                     }
+                } catch (error) {
+                    if (response.status === 206 && !controller.signal.aborted) return { isInvalidRange: true };
+                    throw error;
                 } finally {
-                    await reader.cancel();
+                    await reader.cancel().catch(() => {});
                 }
                 controller.signal.throwIfAborted();
-                if (expectedContentRange && count !== rangeLength) return { isInvalidRange: true };
+                if (!count || count > rangeLength) return { isInvalidRange: true };
                 bytes = bytes.subarray(0, count);
             } else {
                 bytes = new Uint8Array(await response.arrayBuffer());
@@ -53,7 +63,7 @@ final class FrameFetcher {
             for (let index = 0; index < bytes.length; index += 0x8000) {
                 binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
             }
-            return { status: response.status, total, data: btoa(binary) };
+            return { status: response.status, contentRange, contentLength, data: btoa(binary) };
         } finally {
             clearTimeout(timer);
             window.removeEventListener(requestID, abort);
@@ -68,13 +78,13 @@ final class FrameFetcher {
         self.frame = frame
     }
 
-    func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, sampleSize: Int? = nil, expectedContentRange: String? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
-        let header = range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" } ?? ""
+    func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+        let requested = try range.map { try Downloader.RequestedRange($0, isSample: isSample, fileSize: fileSize) }
         let requestID = UUID().uuidString
         let arguments: [String: Any] = [
-            "url": url.absoluteString, "range": header, "timeout": Int(timeout * 1000),
-            "sampleSize": sampleSize ?? 0, "requestID": requestID,
-            "expectedContentRange": expectedContentRange ?? "", "rangeLength": range?.count ?? 0
+            "url": url.absoluteString, "range": requested?.header ?? "", "timeout": Int(timeout * 1000),
+            "isPrefixSample": isSample && range?.lowerBound == 0, "requestID": requestID,
+            "rangeLength": range?.count ?? 0
         ]
         let gate = Gate()
         return try await withTaskCancellationHandler {
@@ -88,7 +98,10 @@ final class FrameFetcher {
                         if (result as? [String: Any])?["isInvalidRange"] as? Bool == true { throw Downloader.InvalidRange() }
                         guard let body = result as? [String: Any], let encoded = body["data"] as? String,
                               let data = Data(base64Encoded: encoded) else { throw YoinkError.downloadFailed("The page refused the download") }
-                        gate.take()?.resume(returning: (data, Int(body["total"] as? String ?? ""), (body["status"] as? Int) == 206))
+                        let status = body["status"] as? Int ?? 0
+                        let response = try requested?.validate(status: status, contentRange: body["contentRange"] as? String, contentLength: body["contentLength"] as? String)
+                        if let response, status == 206, data.count != response.length { throw Downloader.InvalidRange() }
+                        gate.take()?.resume(returning: (data, response?.total, status == 206))
                     } catch {
                         gate.take()?.resume(throwing: error)
                     }

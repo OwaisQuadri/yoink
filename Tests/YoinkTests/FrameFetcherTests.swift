@@ -39,6 +39,83 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         XCTAssertEqual(offset, size)
     }
 
+    func testFileProbeRejectsMalformedPartialResponsesBeforeCachingLayout() async throws {
+        let (webView, media) = try await loadFrame("""
+            window.fetch = async () => new Response(new Uint8Array(window.lengthInBytes), {
+                status: 206, headers: { 'Content-Range': window.contentRange }
+            });
+            """)
+        for (header, length) in [("bytes 16-31/64", 16), ("bytes 0-7/64", 8), ("bytes 0-15/8", 16), ("bytes 0-15/64", 15)] {
+            _ = try await webView.callAsyncJavaScript("window.contentRange = header; window.lengthInBytes = lengthInBytes;",
+                arguments: ["header": header, "lengthInBytes": length], contentWorld: .page)
+            do {
+                try await Downloader.probe(media)
+                XCTFail("Accepted \(header) with \(length) bytes")
+            } catch is Downloader.InvalidRange {}
+        }
+    }
+
+    func testFilePayloadRejectsIgnoredRangeAndShortOrLongBodiesAfterSuccessfulProbe() async throws {
+        let (webView, source) = try await loadFrame("""
+            window.fetch = async (url, options) => {
+                if (options.headers.Range === 'bytes=0-15') {
+                    return new Response(new Uint8Array(16), { status: 206, headers: { 'Content-Range': 'bytes 0-15/64' } });
+                }
+                if (window.bodySize === 64) return new Response(new Uint8Array(64));
+                return new Response(new Uint8Array(window.bodySize), { status: 206, headers: { 'Content-Range': 'bytes 16-31/64' } });
+            };
+            """)
+        let media = try await Downloader.probe(source)
+        XCTAssertEqual(media.fileLayout, .ranges(64))
+        for length in [64, 15, 17] {
+            _ = try await webView.evaluateJavaScript("window.bodySize = \(length)")
+            do {
+                _ = try await Downloader.get(media, media.url, range: 16..<32, fileSize: 64)
+                XCTFail("Accepted \(length) bytes for a 16-byte range")
+            } catch is Downloader.InvalidRange {}
+        }
+    }
+
+    func testSaveReusesFinishedPlaylistButReloadsLiveRangesAndRejectsIncorrectHLSBytes() async throws {
+        let (webView, source) = try await loadFrame("""
+            const revisions = {};
+            window.requests = [];
+            window.fetch = async (url, options) => {
+                const name = new URL(url).pathname.slice(1);
+                const range = options.headers.Range;
+                window.requests.push(range ? `${name} ${range}` : name);
+                if (name.endsWith('.m3u8')) {
+                    const revision = revisions[name] = (revisions[name] || 0) + 1;
+                    const part = `${name}-${revision}.mp4`;
+                    return new Response(`#EXTM3U
+            #EXT-X-MAP:URI="${part}",BYTERANGE="4@0"
+            #EXTINF:1,
+            #EXT-X-BYTERANGE:4@4
+            ${part}
+            ${name === 'finished.m3u8' ? '#EXT-X-ENDLIST' : ''}`);
+                }
+                if (range === 'bytes=4-5') return new Response(new Uint8Array(2), { status: 206, headers: { 'Content-Range': 'bytes 4-5/8' } });
+                if (name.startsWith('finished')) return new Response(new Uint8Array(8));
+                return new Response(new Uint8Array(4), { status: 206, headers: { 'Content-Range': 'bytes 0-3/8' } });
+            };
+            """)
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        for name in ["finished.m3u8", "live.m3u8"] {
+            let url = source.url.deletingLastPathComponent().appendingPathComponent(name)
+            let media = try await Downloader.probe(FoundMedia(url: url, kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
+            do {
+                _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+                XCTFail("Accepted an incorrect HLS range for \(name)")
+            } catch is Downloader.InvalidRange {}
+        }
+        let requests = try await webView.evaluateJavaScript("window.requests")
+        XCTAssertEqual(try XCTUnwrap(requests as? [String]), [
+            "finished.m3u8", "finished.m3u8-1.mp4 bytes=4-5", "finished.m3u8-1.mp4 bytes=0-3",
+            "live.m3u8", "live.m3u8-1.mp4 bytes=4-5", "live.m3u8", "live.m3u8-2.mp4 bytes=0-3", "live.m3u8-2.mp4 bytes=4-7"
+        ])
+    }
+
     func testSavePreservesVideoWhenFourParallelRangesFinishInReverseOrder() async throws {
         let video = try await MediaCommand.run(Downloader.ffmpegURL, [
             "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=960x540:r=30:d=2", "-c:v", "mpeg4", "-g", "1", "-q:v", "2", "-f", "matroska", "-"
@@ -76,6 +153,12 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         let inventory = try await MediaInventory.read(output)
         XCTAssertTrue(inventory.streams.contains { $0.codec_type == "video" })
         XCTAssertEqual(try XCTUnwrap(inventory.format.duration.flatMap(Double.init)), 2, accuracy: 0.05)
+        let input = output.deletingPathExtension().appendingPathExtension("mkv")
+        defer { try? FileManager.default.removeItem(at: input) }
+        try video.write(to: input)
+        let before = try await MediaCommand.run(Downloader.ffmpegURL, ["-v", "error", "-i", input.path, "-map", "0:v:0", "-c", "copy", "-f", "hash", "-"])
+        let after = try await MediaCommand.run(Downloader.ffmpegURL, ["-v", "error", "-i", output.path, "-map", "0:v:0", "-c", "copy", "-f", "hash", "-"])
+        XCTAssertEqual(after, before)
     }
 
     private func loadFrame(_ script: String) async throws -> (WKWebView, FoundMedia) {

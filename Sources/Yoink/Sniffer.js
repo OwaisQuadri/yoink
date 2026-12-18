@@ -5,6 +5,8 @@
   const seen = new Set();
   const documentID = `${Date.now()}-${Math.random()}`;
   const videoIDs = new WeakMap();
+  const nativePlay = HTMLMediaElement.prototype.play;
+  const started = new WeakSet();
   let nextVideoID = 0;
   const changes = new MutationObserver(() => observeVideos());
   const ownerID = (video) => {
@@ -58,29 +60,35 @@
       if (track.src) send(track.src, 'subtitle', track.srclang, ownerID(track.closest('video')));
     });
     document.querySelectorAll('video, video source').forEach((element) => {
-      const source = element.currentSrc || element.src;
       const video = element.tagName === 'VIDEO' ? element : element.closest('video');
       const videoID = ownerID(video);
-      if (source && !source.startsWith('blob:')) send(source, element === video ? 'video' : 'source', '', videoID);
+      if (element.src) send(element.src, element === video ? 'video' : 'source', '', videoID);
+      if (element.currentSrc) send(element.currentSrc, 'video', '', videoID);
     });
   };
+  let attempts = 0;
   const observe = () => {
     observeVideos();
     for (const entry of performance.getEntriesByType('resource')) check(entry.name);
-  };
-  document.addEventListener('DOMContentLoaded', observe, { once: true });
-
-  let attempts = 0;
-  setInterval(() => {
-    observe();
     document.querySelectorAll('video').forEach((video) => {
+      if (started.has(video) || !video.paused) return;
       video.muted = true;
-      if (video.paused) video.play().catch(() => {});
+      if (video.src || video.querySelector('source[src]')) {
+        started.add(video);
+        if (video.preload === 'none' && video.play === nativePlay) {
+          video.dispatchEvent(new Event('play'));
+          return;
+        }
+        video.addEventListener('play', () => video.pause(), { once: true });
+      }
+      video.play()?.catch(() => {});
     });
     if (attempts++ % 3 !== 0 || attempts > 30) return;
     for (const selector of playSelectors) document.querySelector(selector)?.click();
     for (const element of document.querySelectorAll('button, a, div[role="button"]')) {
       if (/^\s*(play|watch now)\s*$/i.test(element.textContent || '')) { element.click(); break; }
     }
-  }, 1000);
+  };
+  document.addEventListener('DOMContentLoaded', () => setTimeout(observe, 0), { once: true });
+  setInterval(observe, 1000);
 })();

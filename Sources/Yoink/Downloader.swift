@@ -26,57 +26,103 @@ enum Downloader {
         var errorDescription: String? { "The video server returned the wrong byte range" }
     }
 
-    private static let directRequests = 8
+    private static let directRequests = 12
     private static let rangeSession: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.httpMaximumConnectionsPerHost = directRequests
         return URLSession(configuration: configuration)
     }()
 
-    private final class RangeReceiver: NSObject, URLSessionDataDelegate {
-        let chunks = AsyncThrowingStream<Data, Error>.makeStream()
-        let expectedContentRange: String
-        let length: Int
+    struct RequestedRange: Sendable {
+        let range: Range<Int>
+        let isSample: Bool
+        let fileSize: Int?
 
-        init(_ expectedContentRange: String, length: Int) {
-            self.expectedContentRange = expectedContentRange
-            self.length = length
+        init(_ range: Range<Int>, isSample: Bool, fileSize: Int?) throws {
+            guard range.lowerBound >= 0, !range.isEmpty else { throw InvalidRange() }
+            self.range = range
+            self.isSample = isSample
+            self.fileSize = fileSize
+        }
+
+        var header: String { "bytes=\(range.lowerBound)-\(range.upperBound - 1)" }
+
+        func validate(status: Int, contentRange: String?, contentLength: String?) throws -> (length: Int, total: Int?) {
+            if status == 200, isSample, range.lowerBound == 0 { return (range.count, nil) }
+            guard status == 206,
+                  let match = contentRange?.lowercased().wholeMatch(of: #/bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)/#),
+                  Int(match.1) == range.lowerBound, let end = Int(match.2) else { throw InvalidRange() }
+            let total = Int(match.3)
+            guard match.3 == "*" || total != nil, fileSize == nil || fileSize == total else { throw InvalidRange() }
+            let upperBound = isSample ? min(range.upperBound, total ?? range.upperBound) : range.upperBound
+            let length = upperBound - range.lowerBound
+            guard length > 0, end == upperBound - 1, upperBound <= (total ?? Int.max),
+                  contentLength.map({ Int($0) == length }) ?? true else { throw InvalidRange() }
+            return (length, total)
+        }
+    }
+
+    private final class RangeReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let chunks = AsyncThrowingStream<Data, Error>.makeStream()
+        private let requested: RequestedRange
+        private var remaining = 0
+
+        init(_ requested: RequestedRange) {
+            self.requested = requested
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                chunks.continuation.finish(throwing: URLError(.badServerResponse))
+            do {
+                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                if http.statusCode == 416 { throw InvalidRange() }
+                guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+                remaining = try requested.validate(
+                    status: http.statusCode,
+                    contentRange: http.value(forHTTPHeaderField: "Content-Range"),
+                    contentLength: http.value(forHTTPHeaderField: "Content-Length")
+                ).length
+                completionHandler(.allow)
+            } catch {
+                chunks.continuation.finish(throwing: error)
                 completionHandler(.cancel)
-                return
             }
-            guard http.statusCode == 206,
-                  http.value(forHTTPHeaderField: "Content-Range")?.lowercased() == expectedContentRange,
-                  http.value(forHTTPHeaderField: "Content-Length").map({ Int($0) == length }) ?? true else {
-                chunks.continuation.finish(throwing: InvalidRange())
-                completionHandler(.cancel)
-                return
-            }
-            completionHandler(.allow)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            if data.count >= remaining, (dataTask.response as? HTTPURLResponse)?.statusCode == 200 {
+                chunks.continuation.yield(data.prefix(remaining))
+                chunks.continuation.finish()
+                dataTask.cancel()
+                return
+            }
+            guard data.count <= remaining else {
+                chunks.continuation.finish(throwing: InvalidRange())
+                dataTask.cancel()
+                return
+            }
+            remaining -= data.count
             chunks.continuation.yield(data)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            chunks.continuation.finish(throwing: error)
+            if remaining != 0, (task.response as? HTTPURLResponse)?.statusCode == 206 {
+                chunks.continuation.finish(throwing: InvalidRange())
+            } else {
+                chunks.continuation.finish(throwing: error)
+            }
         }
     }
 
     private static func parallelRequests(_ media: FoundMedia) -> Int {
-        media.fetcher == nil ? directRequests : 4
+        guard media.fetcher == nil else { return 4 }
+        return media.kind == .file ? directRequests : 8
     }
 
     static var ffmpegURL: URL {
         MediaCommand.tool("ffmpeg")
     }
 
-    static func fetch(_ url: URL, headers: [String: String], range: Range<Int>? = nil, attempts: Int = 3, timeout: TimeInterval = 30, sampleSize: Int? = nil, expectedContentRange: String? = nil) async throws -> (Data, HTTPURLResponse) {
+    static func fetch(_ url: URL, headers: [String: String], range: Range<Int>? = nil, attempts: Int = 3, timeout: TimeInterval = 30, isSample: Bool = false, fileSize: Int? = nil) async throws -> (Data, HTTPURLResponse) {
         func validated(_ response: URLResponse) throws -> HTTPURLResponse {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw YoinkError.downloadFailed("The video server refused the request")
@@ -87,33 +133,24 @@ enum Downloader {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue(Sniffer.userAgent, forHTTPHeaderField: "User-Agent")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        if let range { request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range") }
+        let requested = try range.map { try RequestedRange($0, isSample: isSample, fileSize: fileSize) }
+        if let requested { request.setValue(requested.header, forHTTPHeaderField: "Range") }
         var lastError: Error = YoinkError.downloadFailed("Download failed")
         for attempt in 0..<attempts {
             try Task.checkCancellation()
             if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
             do {
-                if let sampleSize {
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
-                    defer { bytes.task.cancel() }
-                    let http = try validated(response)
-                    var data = Data()
-                    for try await byte in bytes.prefix(sampleSize) { data.append(byte) }
-                    try Task.checkCancellation()
-                    return (data, http)
-                }
-                if let expectedContentRange, let range {
-                    let receiver = RangeReceiver(expectedContentRange, length: range.count)
-                    let task = rangeSession.dataTask(with: request)
+                if let requested {
+                    let receiver = RangeReceiver(requested)
+                    let session = isSample ? URLSession.shared : rangeSession
+                    let task = session.dataTask(with: request)
                     task.delegate = receiver
                     task.resume()
                     defer { task.cancel() }
-                    var data = Data(capacity: range.count)
-                    for try await chunk in receiver.chunks.stream {
-                        guard chunk.count <= range.count - data.count else { throw InvalidRange() }
-                        data.append(chunk)
-                    }
+                    var data = Data(capacity: min(requested.range.count, 5 << 20))
+                    for try await chunk in receiver.chunks.stream { data.append(chunk) }
                     try Task.checkCancellation()
+                    guard !data.isEmpty else { throw InvalidRange() }
                     guard let response = task.response else { throw URLError(.badServerResponse) }
                     return (data, try validated(response))
                 }
@@ -156,18 +193,13 @@ enum Downloader {
     }
 
     static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
-        let sampleSize = isSample ? range?.count : nil
-        var expectedContentRange: String?
-        if let range, let fileSize {
-            expectedContentRange = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(fileSize)"
-        }
         if let fetcher = media.fetcher {
             var lastError: Error = YoinkError.downloadFailed("Download failed")
             for attempt in 0..<(isProbe ? 1 : 3) {
                 try Task.checkCancellation()
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
                 do {
-                    return try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, sampleSize: sampleSize, expectedContentRange: expectedContentRange)
+                    return try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isSample: isSample, fileSize: fileSize)
                 } catch let error as InvalidRange {
                     throw error
                 } catch is CancellationError {
@@ -179,7 +211,7 @@ enum Downloader {
             }
             throw lastError
         }
-        let (data, response) = try await fetch(url, headers: media.requestHeaders(for: url), range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, sampleSize: sampleSize, expectedContentRange: expectedContentRange)
+        let (data, response) = try await fetch(url, headers: media.requestHeaders(for: url), range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, isSample: isSample, fileSize: fileSize)
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
         return (data, total, response.statusCode == 206)
     }
@@ -213,14 +245,12 @@ enum Downloader {
         onProgress: @escaping @MainActor (Double) -> Void
     ) async throws -> String? {
         defer { try? FileManager.default.removeItem(at: work) }
-        let tracker = await ProgressTracker(onProgress: onProgress)
 
         let staged: URL
         let sourceTracks: [SubtitleTrack]
         let selectedAudioLanguage: String?
         do {
-            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-            (staged, sourceTracks, selectedAudioLanguage) = try await acquire(media, work: work, tracker: tracker, subtitleChoice: subtitleChoice)
+            (staged, sourceTracks, selectedAudioLanguage) = try await acquire(media, work: work, subtitleChoice: subtitleChoice, onProgress: onProgress)
             await onAcquired()
         } catch {
             await onAcquired()
@@ -247,7 +277,54 @@ enum Downloader {
         return warning
     }
 
-    private static func acquire(_ media: FoundMedia, work: URL, tracker: ProgressTracker, subtitleChoice: SubtitleChoice = .default) async throws -> (URL, [SubtitleTrack], String?) {
+    private static func acquire(_ media: FoundMedia, work: URL, subtitleChoice: SubtitleChoice, onProgress: @escaping @MainActor (Double) -> Void) async throws -> (URL, [SubtitleTrack], String?) {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let directory = media.alternatives.isEmpty ? work : work.appendingPathComponent("source-\(attempt)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            do {
+                let source = attempt == 0 ? media : try await probeAlternative(media.alternatives[attempt - 1])
+                let tracker = await ProgressTracker(onProgress: onProgress)
+                return try await acquireSource(source, work: directory, tracker: tracker, subtitleChoice: subtitleChoice)
+            } catch {
+                try Task.checkCancellation()
+                guard attempt < media.alternatives.count, isSourceFailure(error) else { throw error }
+                try FileManager.default.removeItem(at: directory)
+                attempt += 1
+                await onProgress(0)
+            }
+        }
+    }
+
+    private static func probeAlternative(_ media: FoundMedia) async throws -> FoundMedia {
+        var direct = media
+        direct.fetcher = nil
+        do {
+            return try await probe(direct)
+        } catch {
+            try Task.checkCancellation()
+            guard media.kind != .dash, media.fetcher != nil, isSourceFailure(error) else { throw error }
+            return try await probe(media)
+        }
+    }
+
+    private static func isSourceFailure(_ error: Error) -> Bool {
+        switch error {
+        case is InvalidRange, YoinkError.noVideo:
+            return true
+        case let error as URLError:
+            return error.code != .cancelled
+        case YoinkError.downloadFailed(let reason):
+            return reason == "The video server refused the request" || reason == "The page refused the download"
+                || reason == "The page stopped responding" || reason.hasPrefix("Error opening input")
+                || reason.contains("Invalid data found when processing input")
+        default:
+            return (error as NSError).domain == "WKErrorDomain"
+        }
+    }
+
+    private static func acquireSource(_ media: FoundMedia, work: URL, tracker: ProgressTracker, subtitleChoice: SubtitleChoice) async throws -> (URL, [SubtitleTrack], String?) {
         let inputs: [String]
         var selectedAudioLanguage: String?
         var subtitles = media.subtitles
@@ -355,7 +432,8 @@ enum Downloader {
     private static func fileLayout(_ media: FoundMedia, isProbe: Bool) async throws -> FileLayout {
         let (data, total, isPartial) = try await get(media, media.url, range: 0..<16, isProbe: isProbe, isSample: true)
         guard let first = data.first, ![UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains(first) else { throw YoinkError.noVideo }
-        guard isPartial, let size = total, size > 0 else { return .whole }
+        guard isPartial, let size = total else { return .whole }
+        guard size <= 1 << 40 else { throw InvalidRange() }
         return .ranges(size)
     }
 
@@ -415,7 +493,7 @@ enum Downloader {
                 }
             }
             func refill() {
-                while active < slots, nextStart < segments.count, nextStart - nextWrite < 2 * slots {
+                while active < slots, nextStart < segments.count, nextStart - nextWrite < min(2 * slots, 16) {
                     start(nextStart)
                     active += 1
                     nextStart += 1
