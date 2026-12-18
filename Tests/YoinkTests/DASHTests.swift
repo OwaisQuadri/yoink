@@ -5,7 +5,7 @@ import Testing
 @testable import Yoink
 
 struct DASHTests {
-    @Test(arguments: ["public", "preview", "login", "redirect", "matchingRedirect", "loginRedirect", "grantRedirect", "matchingPort", "previewPort", "sharedPortCookie", "entity"])
+    @Test(arguments: ["public", "stream", "preview", "login", "redirect", "matchingRedirect", "loginRedirect", "grantRedirect", "matchingPort", "previewPort", "sharedPortCookie", "entity"])
     func probeRequiresTheSamePublicManifest(_ name: String) async throws {
         let requests = OSAllocatedUnfairLock(initialState: Set<String>())
         let parameters = NWParameters.tcp
@@ -38,7 +38,7 @@ struct DASHTests {
                     let isSignedIn = headers.contains("\r\ncookie: fixture=1\r\n")
                     let isRedirected = headers.hasPrefix("get /outside/episode.mpd ")
                     let isDestinationCookie = headers.contains("\r\ncookie: destination=1\r\n")
-                    let access = isSignedIn ? "browser" : "public"
+                    let access = headers.contains("\r\nrange: bytes=0-15\r\n") ? "prefix" : (isSignedIn ? "browser" : "public")
                     let outside = isDestinationCookie ? "destination" : (headers.contains("\r\ncookie:") ? "outside-cookie" : "outside-public")
                     requests.withLock { _ = $0.insert(isRedirected ? outside : access) }
 
@@ -86,11 +86,12 @@ struct DASHTests {
         }
         listener.newConnectionHandler = { respond($0, location: location) }
         let port = try await Self.start(listener)
-        let url = try #require(URL(string: "http://localhost:\(port)/watch/\(name).mpd"))
+        let address = name == "stream" ? name : "\(name).mpd"
+        let url = try #require(URL(string: "http://localhost:\(port)/watch/\(address)"))
         let path = name == "sharedPortCookie" ? "/" : "/watch/"
         let cookie = try #require(HTTPCookie(properties: [.domain: "localhost", .path: path, .name: "fixture", .value: "1"]))
         let headers = name == "public" ? ["Referer": "https://player.example/watch#access_token=private-fragment"] : [:]
-        var media = FoundMedia(url: url, kind: .dash, title: "Episode", headers: headers)
+        var media = FoundMedia(url: url, kind: name == "stream" ? .file : .dash, title: "Episode", headers: headers)
         if isSecondPort {
             let destinationCookie = try #require(HTTPCookie(properties: [.domain: "localhost", .path: "/outside/", .name: "destination", .value: "1"]))
             media.replaceCookies([cookie, destinationCookie])
@@ -99,9 +100,12 @@ struct DASHTests {
         }
         try #require(media.headers["Cookie"] == "fixture=1")
 
-        if name == "public" || name == "matchingRedirect" || name == "matchingPort" {
+        if ["public", "stream", "matchingRedirect", "matchingPort"].contains(name) {
             let result = try await Downloader.probe(media)
             #expect(result.url == url)
+            #expect(result.kind == .dash)
+            let access = try #require(result.dashAccess)
+            #expect(access.headers["Cookie"] == nil)
         } else {
             await #expect(throws: (any Error).self) { _ = try await Downloader.probe(media) }
         }
@@ -116,6 +120,7 @@ struct DASHTests {
             #expect(requests.withLock { $0.contains("fallback") })
         }
         let seen = requests.withLock { $0 }
+        if name == "stream" { #expect(seen.contains("prefix")) }
         if name != "login" { #expect(seen.contains("browser")) }
         if name != "redirect" { #expect(seen.contains("public")) }
         if ["matchingRedirect", "loginRedirect", "matchingPort", "previewPort"].contains(name) { #expect(seen.contains("outside-public")) }

@@ -3,7 +3,7 @@ import Testing
 @testable import Yoink
 
 struct CoverArtTests {
-    @Test func coverArtAndIncompatibleVideoFallBackToMP4CompatibleSibling() async throws {
+    @Test func coverArtEmptyVideoAndIncompatibleStreamsFallBackToMP4CompatibleSibling() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-cover-art-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -11,6 +11,8 @@ struct CoverArtTests {
         let cover = directory.appendingPathComponent("cover.mp4")
         let vp8 = directory.appendingPathComponent("vp8.ivf")
         let proRes = directory.appendingPathComponent("prores.mov")
+        let trueHD = directory.appendingPathComponent("truehd.mkv")
+        let emptyVideo = directory.appendingPathComponent("empty-video.mkv")
         let video = directory.appendingPathComponent("video.mp4")
         let output = directory.appendingPathComponent("saved.mp4")
         _ = try await MediaCommand.run(Downloader.ffmpegURL, [
@@ -23,9 +25,14 @@ struct CoverArtTests {
         let vp8Frame = try #require(Data(base64Encoded: "REtJRgAAIABWUDgwEAAQAAEAAAABAAAAAQAAAAAAAAAfAAAAAAAAAAAAAAAQAgCdASoQABAAAEcIhYWImYSIAgIADA1gAP7/q1CA"))
         try vp8Frame.write(to: vp8)
         _ = try await MediaCommand.run(Downloader.ffmpegURL, [
-            "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:d=1", "-c:v", "mpeg4", video.path,
-            "-frames:v", "1", "-c:v", "prores", "-pix_fmt", "yuv422p10le", proRes.path
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:d=1", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1",
+            "-an", "-c:v", "mpeg4", video.path,
+            "-an", "-frames:v", "1", "-c:v", "prores", "-pix_fmt", "yuv422p10le", proRes.path,
+            "-c:v", "mpeg4", "-c:a", "truehd", "-strict:a", "-2", trueHD.path,
+            "-c:v", "mpeg4", "-bsf:v", "noise=drop=1", "-c:a", "aac", emptyVideo.path
         ])
+        let emptyFixture = try await MediaInventory.read(emptyVideo)
+        try #require(emptyFixture.streams.compactMap(\.codec_name).sorted() == ["aac", "mpeg4"])
 
         try #require(URLProtocol.registerClass(CoverArtProtocol.self))
         defer { URLProtocol.unregisterClass(CoverArtProtocol.self) }
@@ -44,10 +51,10 @@ struct CoverArtTests {
         } catch YoinkError.noVideo {}
         #expect(!FileManager.default.fileExists(atPath: output.path))
 
-        media.alternatives = [source(cover), source(vp8), source(proRes), source(video)]
+        media.alternatives = [source(cover), source(vp8), source(proRes), source(trueHD), source(emptyVideo), source(video)]
         try await save(media)
         let saved = try await MediaInventory.read(output)
-        #expect(saved.streams.filter { $0.codec_type == "video" }.compactMap(\.codec_name) == ["mpeg4"])
+        #expect(saved.streams.compactMap(\.codec_name) == ["mpeg4"])
     }
 }
 

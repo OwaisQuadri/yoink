@@ -4,23 +4,53 @@ import WebKit
 
 @MainActor
 struct BackupAccessTests {
-    @Test func unprobedBackupRechecksItsFinishedPreviewWhenTheBrowserCookieChanges() async throws {
+    enum CookieChange: CaseIterable {
+        case duringBackupProbe, afterPlaylistHint, duringLastRefresh
+    }
+
+    @Test(arguments: CookieChange.allCases)
+    func backupDiscardsStalePlaylistHintsAndRefreshesOnlyOnce(change: CookieChange) async throws {
         let episode = try await MediaCommand.run(Downloader.ffmpegURL, [
-            "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
+            "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "-"
         ])
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
         sniffer.webView.configuration.userContentController.addScriptMessageHandler(BackupCookie(), contentWorld: .page, name: "grantAccess")
+        let primary = change == .duringLastRefresh ? "" : "<source src=\"primary.m3u8\">"
+        let backupPath = change == .duringBackupProbe ? "/backup.m3u8" : "/backup"
         let page = """
             <!doctype html>
             <base href="http://localhost:9/">
-            <video preload="none"><source src="primary.m3u8"><source src="backup.m3u8"></video>
+            <video preload="none">\(primary)<source src="\(backupPath)"></video>
             <script>
-            document.querySelector('video').play = async () => {};
+            const video = document.querySelector('video');
+            video.play = async () => {};
+            if (\(change == .afterPlaylistHint)) {
+                window.__yoinkScan();
+                const preview = new XMLHttpRequest();
+                preview.open('GET', '/backup');
+                preview.getResponseHeader = () => 'application/vnd.apple.mpegurl';
+                preview.dispatchEvent(new Event('load'));
+            }
+            const episode = Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0));
             window.requests = [];
             window.fetch = async (url, options) => {
                 const path = new URL(url).pathname;
-                if (path === '/primary.m3u8') return new Response('#EXTM3U\\n#EXTINF:1,\\n#EXT-X-BYTERANGE:16@0\\nprimary.ts\\n#EXT-X-ENDLIST');
+                if (path === '/primary.m3u8') {
+                    if (\(change == .afterPlaylistHint)) await window.webkit.messageHandlers.grantAccess.postMessage('granted');
+                    return new Response('#EXTM3U\\n#EXTINF:1,\\n#EXT-X-BYTERANGE:16@0\\nprimary.ts\\n#EXT-X-ENDLIST');
+                }
+                if (path === '/backup') {
+                    window.requests.push(options.headers.Range ?? 'whole backup');
+                    if (\(change == .duringLastRefresh)) {
+                        if (!window.isAuthorized) {
+                            video.insertAdjacentHTML('afterbegin', '<source src="primary.m3u8">');
+                            window.__yoinkScan();
+                        }
+                        window.isAuthorized = await window.webkit.messageHandlers.grantAccess.postMessage(window.isAuthorized ? 'changed' : 'granted');
+                    }
+                    return new Response(episode);
+                }
                 if (path === '/primary.ts' && options.headers.Range === 'bytes=0-1') {
                     return new Response(new Uint8Array(2), { status: 206, headers: { 'Content-Range': 'bytes 0-1/16' } });
                 }
@@ -32,7 +62,7 @@ struct BackupAccessTests {
                     return new Response(`#EXTM3U\\n#EXTINF:1,\\n${segment}\\n#EXT-X-ENDLIST`);
                 }
                 if (path === '/preview.ts' && options.headers.Range) return new Response(new Uint8Array(2));
-                if (path === '/episode.ts') return new Response(Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0)));
+                if (path === '/episode.ts') return new Response(episode);
                 return new Response(null, { status: 416 });
             };
             </script>
@@ -41,14 +71,27 @@ struct BackupAccessTests {
         let media = try await sniffer.find(url)
         try #require(media.url.path == "/primary.m3u8")
         let backup = try #require(media.alternatives.first)
-        try #require(backup.url.path == "/backup.m3u8" && backup.probeAccess == nil)
+        try #require(backup.url.path == backupPath && backup.probeAccess == nil)
+        if change != .duringBackupProbe { try #require(backup.headers["Cookie"] == "access=granted") }
 
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-backup-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: output) }
-        _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+        do {
+            _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+        } catch YoinkError.noVideo where change == .duringLastRefresh {
+            let requests = try await sniffer.webView.evaluateJavaScript("window.requests")
+            #expect(requests as? [String] == ["bytes=0-15", "/primary.ts", "bytes=0-15"])
+            #expect(!FileManager.default.fileExists(atPath: output.path))
+            return
+        }
 
+        try #require(change != .duringLastRefresh)
         let requests = try await sniffer.webView.evaluateJavaScript("window.requests")
-        #expect(requests as? [String] == ["/primary.ts", "/backup.m3u8", "/backup.m3u8", "episode sample", "/episode.ts"])
+        if change == .afterPlaylistHint {
+            #expect(requests as? [String] == ["/primary.ts", "bytes=0-15", "whole backup"])
+        } else {
+            #expect(requests as? [String] == ["/primary.ts", "/backup.m3u8", "/backup.m3u8", "episode sample", "/episode.ts"])
+        }
         let inventory = try await MediaInventory.read(output)
         #expect(inventory.streams.contains { $0.codec_type == "video" })
     }
@@ -118,8 +161,9 @@ private final class NativeCookieProtocol: URLProtocol {
 @MainActor
 private final class BackupCookie: NSObject, WKScriptMessageHandlerWithReply {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        let value = message.body as? String
         guard let store = message.webView?.configuration.websiteDataStore.httpCookieStore,
-              let cookie = HTTPCookie(properties: [.domain: "localhost", .path: "/", .name: "access", .value: "granted"]) else {
+              let cookie = HTTPCookie(properties: [.domain: "localhost", .path: value == nil ? "/" : "/backup", .name: "access", .value: value ?? "granted"]) else {
             replyHandler(nil, "Cannot grant backup access")
             return
         }

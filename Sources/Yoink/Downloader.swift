@@ -348,14 +348,15 @@ enum Downloader {
 
     private static func probeCurrentAccess(_ media: FoundMedia) async throws -> FoundMedia {
         var media = media
-        switch media.kind {
-        case .file:
-            if case .file(let layout) = try await fileSample(media, isProbe: true) {
-                media.fileLayout = layout
-                return media
+        if media.kind == .file {
+            switch try await fileSample(media, isProbe: true) {
+            case .file(let layout): media.fileLayout = layout
+            case .hls: media.kind = .hls
+            case .dash: media.kind = .dash
             }
-            media.kind = .hls
-            fallthrough
+        }
+        switch media.kind {
+        case .file: return media
         case .hls:
             var selection = try await resolveHLS(media, isProbe: true)
             guard let first = selection.video.segments.first else { throw YoinkError.noVideo }
@@ -363,7 +364,9 @@ enum Downloader {
             guard !range.isEmpty else { throw YoinkError.noVideo }
             let sample = try await getResponse(media, first.url, range: range, isProbe: true, isSample: first.byteRange == nil)
             selection.video.fileETag = sample.strongETag
+            selection.video.sampleURL = sample.url
             selection.video.sampleTotal = sample.total
+            selection.video.sampleEnd = range.lowerBound + sample.data.count
             media.hlsSelection = selection.isFinished ? selection : nil
         case .dash:
             media.dashAccess = try await DASHAccess.verified(for: media)
@@ -443,8 +446,10 @@ enum Downloader {
             let cookies = await fetcher.cookies()
             try Task.checkCancellation()
             if request.replaceCookies(cookies) {
-                guard !isRefreshed else { throw YoinkError.noVideo }
-                isRefreshed = isChecked
+                if isChecked {
+                    guard !isRefreshed else { throw YoinkError.noVideo }
+                    isRefreshed = true
+                }
                 request.kind = fetcher.backupKind ?? media.kind
             } else if isChecked {
                 if fetcher.isDirectBackup || media.kind == .dash { request.fetcher = nil }
@@ -512,6 +517,7 @@ enum Downloader {
         var selectedAudioLanguage: String?
         var subtitles = media.subtitles
         var timeline = TransportTimeline.available([])
+        var versions: [Substring: FileVersion] = [:]
         switch media.kind {
         case .hls:
             let tracks: [HLSTrack]
@@ -522,7 +528,7 @@ enum Downloader {
             var files: [String] = []
             for (index, track) in tracks.enumerated() {
                 let file = work.appendingPathComponent("track\(index)")
-                let downloadedTimeline = try await download(track, media: media, to: file, tracker: tracker, isVideo: index == 0 && !subtitleChoice.languages.isEmpty)
+                let downloadedTimeline = try await download(track, media: media, to: file, tracker: tracker, versions: &versions, isVideo: index == 0 && !subtitleChoice.languages.isEmpty)
                 if index == 0 { timeline = downloadedTimeline }
                 files.append(file.path)
             }
@@ -531,7 +537,7 @@ enum Downloader {
             let track = try await fileTrack(media)
             await MainActor.run { tracker.total = track.segments.count }
             let file = work.appendingPathComponent("file")
-            _ = try await download(track, media: media, to: file, tracker: tracker)
+            _ = try await download(track, media: media, to: file, tracker: tracker, versions: &versions)
             inputs = [file.path]
         case .dash:
             headers = try await DASHAccess.verified(for: media).headers
@@ -549,11 +555,10 @@ enum Downloader {
                 }
             }
         }
-        let staged = work.appendingPathComponent("video.mkv")
+        let staged = work.appendingPathComponent("video.mp4")
         _ = try await MediaCommand.run(ffmpegURL, remuxArguments(inputs, headers: headers, to: staged))
         let stagedInventory = try await MediaInventory.read(staged)
-        guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }),
-              video.codec_name != "vp8", video.codec_name != "prores" else { throw YoinkError.noVideo }
+        guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }) else { throw YoinkError.noVideo }
         guard !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
         let videoStart = video.start_time.flatMap(Double.init) ?? 0
         let formatStart = stagedInventory.format.start_time.flatMap(Double.init) ?? 0
@@ -618,13 +623,19 @@ enum Downloader {
     private enum FileSample {
         case file(FileLayout)
         case hls
+        case dash
     }
 
     private static func fileSample(_ media: FoundMedia, isProbe: Bool) async throws -> FileSample {
         let sample = try await getResponse(media, media.url, range: 0..<16, isProbe: isProbe, isSample: true)
         let data = sample.data
         if data.starts(with: "#EXTM3U".utf8) { return .hls }
-        guard let first = data.first, ![UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains(first) else { throw YoinkError.noVideo }
+        let prefix = String(decoding: data, as: UTF8.self).drop { $0.isWhitespace || $0 == "\u{FEFF}" }
+        guard !data.isEmpty, prefix.first != "{", prefix.first != "[" else { throw YoinkError.noVideo }
+        if prefix.first == "<" {
+            guard media.fetcher == nil, media.probeAccess?.nativeCookieStorage?.cookies?.isEmpty != false else { throw YoinkError.noVideo }
+            return .dash
+        }
         guard sample.isPartial, let size = sample.total else { return .file(.wholeFile(strongETag: sample.strongETag)) }
         guard size <= 1 << 40 else { throw InvalidRange() }
         return .file(.ranges(size, strongETag: sample.strongETag))
@@ -651,26 +662,47 @@ enum Downloader {
         }
     }
 
-    private static func download(_ track: HLSTrack, media: FoundMedia, to file: URL, tracker: ProgressTracker, isVideo: Bool = false) async throws -> TransportTimeline {
+    private final class FileVersion {
+        var aliases: [Substring] = []
+        var strongETag: String?
+        var total: Int?
+        var end = 0
+
+        func check(strongETag: String?, total: Int?, end: Int) throws {
+            if let tag = self.strongETag, let strongETag, tag != strongETag { throw InvalidRange() }
+            if let size = self.total, let total, size != total { throw InvalidRange() }
+            self.strongETag = strongETag ?? self.strongETag
+            self.total = total ?? self.total
+            self.end = max(self.end, end)
+            if let size = self.total, self.end > size { throw InvalidRange() }
+        }
+    }
+
+    private static func download(_ track: HLSTrack, media: FoundMedia, to file: URL, tracker: ProgressTracker, versions: inout [Substring: FileVersion], isVideo: Bool = false) async throws -> TransportTimeline {
         FileManager.default.createFile(atPath: file.path, contents: nil)
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
         func resource(_ url: URL) -> Substring {
             url.absoluteString.prefix { $0 != "#" }
         }
-        var versions: [Substring: (strongETag: String?, total: Int?, end: Int)] = [:]
-        if let first = track.segments.first {
-            versions[resource(first.url)] = (track.fileETag, track.sampleTotal, 0)
-        }
-        func checkVersion(_ segment: HLSSegment, strongETag: String?, total: Int?) throws {
+        func checkVersion(_ segment: HLSSegment, resolved: URL? = nil, strongETag: String?, total: Int?, sampleEnd: Int = 0) throws {
             let key = resource(segment.url)
-            let previous = versions[key]
-            if let tag = previous?.strongETag, let strongETag, tag != strongETag { throw InvalidRange() }
-            if let size = previous?.total, let total, size != total { throw InvalidRange() }
-            let end = max(previous?.end ?? 0, segment.byteRange?.upperBound ?? 0)
-            let size = total ?? previous?.total
-            if let size, end > size { throw InvalidRange() }
-            versions[key] = (strongETag ?? previous?.strongETag, size, end)
+            let target = resolved.map(resource) ?? key
+            var version = versions[key] ?? versions[target] ?? FileVersion()
+            if var other = versions[target], other !== version {
+                if other.aliases.count > version.aliases.count { swap(&other, &version) }
+                try version.check(strongETag: other.strongETag, total: other.total, end: other.end)
+                for alias in other.aliases { versions[alias] = version }
+                version.aliases += other.aliases
+            }
+            for alias in [key, target] where versions[alias] == nil {
+                versions[alias] = version
+                version.aliases.append(alias)
+            }
+            try version.check(strongETag: strongETag, total: total, end: segment.byteRange?.upperBound ?? sampleEnd)
+        }
+        if let first = track.segments.first {
+            try checkVersion(first, resolved: track.sampleURL, strongETag: track.fileETag, total: track.sampleTotal, sampleEnd: track.sampleEnd)
         }
         if media.kind == .hls {
             for segment in track.segments where segment.byteRange != nil {
@@ -681,7 +713,7 @@ enum Downloader {
         if let initSegment = track.initSegment {
             let result = try await getResponse(media, initSegment.url, range: initSegment.byteRange)
             guard !result.data.isEmpty else { throw YoinkError.noVideo }
-            try checkVersion(initSegment, strongETag: result.strongETag, total: result.isPartial ? result.total : result.data.count)
+            try checkVersion(initSegment, resolved: result.url, strongETag: result.strongETag, total: result.isPartial ? result.total : result.data.count)
             initialization = result.data
             try handle.write(contentsOf: initialization)
         }
@@ -695,7 +727,7 @@ enum Downloader {
         let segments = track.segments
         let fileSize = media.kind == .file ? segments.last?.byteRange?.upperBound : nil
 
-        try await withThrowingTaskGroup(of: (Int, Data, String?, Int?).self) { group in
+        try await withThrowingTaskGroup(of: (Int, Data, URL, String?, Int?).self) { group in
             var nextStart = 0
             var nextWrite = 0
             var pending: [Int: Data] = [:]
@@ -713,7 +745,7 @@ enum Downloader {
                         data = try HLS.decrypt(data, key: key, iv: iv)
                     }
                     guard !data.isEmpty else { throw YoinkError.noVideo }
-                    return (index, data, result.strongETag, result.isPartial ? result.total : result.data.count)
+                    return (index, data, result.url, result.strongETag, result.isPartial ? result.total : result.data.count)
                 }
             }
             func refill() {
@@ -724,12 +756,9 @@ enum Downloader {
                 }
             }
             refill()
-            for try await (index, data, strongETag, total) in group {
+            for try await (index, data, resolved, strongETag, total) in group {
                 try Task.checkCancellation()
-                let segment = segments[index]
-                if versions[resource(segment.url)] != nil {
-                    try checkVersion(segment, strongETag: strongETag, total: total)
-                }
+                try checkVersion(segments[index], resolved: resolved, strongETag: strongETag, total: total)
                 active -= 1
                 pending[index] = data
                 while let ready = pending.removeValue(forKey: nextWrite) {
@@ -772,7 +801,7 @@ enum Downloader {
         }
         let audioInput = inputs.count > 1 ? 1 : 0
         arguments += ["-map", "0:V:0", "-map", "\(audioInput):a:0?"]
-        arguments += ["-c", "copy", "-f", "matroska", output.path]
+        arguments += ["-c", "copy", "-f", "mp4", output.path]
         return arguments
     }
 }

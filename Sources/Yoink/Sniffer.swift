@@ -122,11 +122,15 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
 
         var id = UUID()
         let url: URL
-        var kind: FoundMedia.Kind
+        let addressKind: FoundMedia.Kind
+        var responseKind: FoundMedia.Kind?
         let documentID: String
         let videoID: String
         let isCurrent: Bool
         let frame: WKFrameInfo
+
+        var kind: FoundMedia.Kind { responseKind ?? addressKind }
+        var probeKind: FoundMedia.Kind { addressKind == .file ? .file : kind }
 
         var key: Key {
             Key(documentID: documentID, address: url.absoluteString.prefix { $0 != "#" })
@@ -395,6 +399,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 let key = check.source.key
                 guard let headers = pageHeaders[key.documentID], !check.matches(headers: headers, cookies: cookies) else { continue }
                 expired.insert(key)
+                if check.source.addressKind != .file { responseKinds[key] = nil }
                 frames[key.documentID] = check.source.frame
                 if attempt.refreshed.contains(key) {
                     attempt.exhausted.insert(key)
@@ -408,7 +413,6 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                     guard let frame = frames[documentID] else { continue }
                     let addresses = keys.map { String($0.address) }
                     _ = try? await webView.callAsyncJavaScript("window.__yoinkAccessChanged?.(addresses)", arguments: ["addresses": addresses], in: frame, contentWorld: .page)
-                    for key in keys { responseKinds[key] = nil }
                 }
                 finalScan = nil
                 continue
@@ -422,8 +426,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 }
             }
             for source in ranked {
-                guard let check = attempt.checks[source.id], source.kind != check.request.kind, source.kind != check.media?.kind else { continue }
-                if source.kind == .hls || (source.kind == .dash && check.request.kind == .file) {
+                guard let check = attempt.checks[source.id], source.kind != check.source.kind, source.kind != check.media?.kind else { continue }
+                if source.kind == .hls || (source.kind == .dash && check.source.kind == .file) {
                     attempt.checks[source.id] = nil
                 }
             }
@@ -489,16 +493,16 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             guard let player = players.first(where: { $0.documentID == chosen.documentID && $0.videoID == chosen.videoID }) else { return media }
             media.subtitles = player.captions
             for sibling in eligible where chosen.isSameVideo(as: sibling) && chosen.key != sibling.key {
-                let addressKind = player.sources.first { $0.id == sibling.id }?.kind ?? sibling.kind
+                let isRefreshed = attempt.refreshed.contains(sibling.key) || attempt.needsRefresh.contains(sibling.key)
                 var backup: FoundMedia
                 if let previous = checks[sibling.id]?.media {
                     backup = previous
                     backup.replaceCookies(cookies)
                     backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame, isDirectBackup: previous.fetcher == nil,
-                                                  backupKind: addressKind, isRefreshed: attempt.refreshed.contains(sibling.key))
+                                                  backupKind: sibling.addressKind, isRefreshed: isRefreshed)
                 } else {
                     backup = makeMedia(sibling, cookies: cookies)
-                    backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame, backupKind: addressKind)
+                    backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame, backupKind: sibling.addressKind, isRefreshed: isRefreshed)
                 }
                 backup.subtitles = player.captions
                 media.alternatives.append(backup)
@@ -510,7 +514,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
 
     private func makeMedia(_ chosen: Candidate, cookies: [HTTPCookie]) -> FoundMedia {
         let headers = pageHeaders[chosen.documentID] ?? [:]
-        var media = FoundMedia(url: chosen.url, kind: chosen.kind, title: Self.cleanTitle(webView.title ?? ""), headers: headers)
+        var media = FoundMedia(url: chosen.url, kind: chosen.probeKind, title: Self.cleanTitle(webView.title ?? ""), headers: headers)
         media.replaceCookies(cookies)
         return media
     }
@@ -522,7 +526,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             try Task.checkCancellation()
             log.error("direct probe failed \(chosen.url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
-        guard chosen.kind != .dash else { return nil }
+        guard request.kind != .dash else { return nil }
         media.fetcher = FrameFetcher(webView: webView, frame: chosen.frame)
         do { return try await Downloader.probe(media) } catch {
             try Task.checkCancellation()
@@ -548,7 +552,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     private func choices() -> [Candidate] {
         (players.flatMap(\.sources) + network).map { source in
             var source = source
-            source.kind = responseKinds[source.key] ?? source.kind
+            source.responseKind = responseKinds[source.key]
             return source
         }
     }
@@ -571,7 +575,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             else if address.contains(".mpd") { kind = .dash }
             else { kind = .file }
             observedURLs.insert(url)
-            return Candidate(url: url, kind: kind, documentID: documentID, videoID: videoID, isCurrent: isCurrent, frame: message.frameInfo)
+            return Candidate(url: url, addressKind: kind, documentID: documentID, videoID: videoID, isCurrent: isCurrent, frame: message.frameInfo)
         }
         if observation == "document", message.frameInfo.isMainFrame { clearSources() }
         var headers = MediaInventory.pageHeaders(["Referer": page])

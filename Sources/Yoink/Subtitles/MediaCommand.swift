@@ -64,6 +64,13 @@ enum MediaCommand {
                    lines.contains(where: { $0.hasPrefix("Failed to set value '0:V:0' for option 'map':") }) {
                     throw YoinkError.noVideo
                 }
+                if process.arguments?.contains("0:V:0") == true, lines.contains(where: { line in
+                    line.contains("Could not write header (incorrect codec parameters ?): ") &&
+                        (line.hasSuffix(": Invalid argument") || line.hasSuffix(": Experimental feature") ||
+                         line.hasSuffix(": Not yet implemented in FFmpeg, patches welcome"))
+                }) {
+                    throw YoinkError.noVideo
+                }
                 throw YoinkError.downloadFailed(lines.last.map(String.init) ?? "Media processing failed")
             }
             return data

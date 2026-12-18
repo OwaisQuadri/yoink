@@ -14,7 +14,9 @@ struct HLSTrack {
     var initSegment: HLSSegment?
     var segments: [HLSSegment] = []
     var fileETag: String?
+    var sampleURL: URL?
     var sampleTotal: Int?
+    var sampleEnd = 0
 }
 
 enum HLS {

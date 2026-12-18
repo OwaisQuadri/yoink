@@ -224,8 +224,17 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
     func testSaveRejectsConflictingHLSVersionsFromSampleMapOrSegments() async throws {
         let (webView, source) = try await loadFrame("""
             window.fetch = async (url, options) => {
+                if (url.endsWith('master.m3u8')) return new Response(`#EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",URI="audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="audio"
+            video.m3u8`);
+                if (url.endsWith('audio.m3u8')) return new Response(`#EXTM3U
+            #EXTINF:1,
+            #EXT-X-BYTERANGE:4@12
+            video.mp4?sig=a%23b#audio
+            #EXT-X-ENDLIST`);
                 if (url.endsWith('.m3u8')) return new Response(`#EXTM3U
-            #EXT-X-MAP:URI="video.mp4?sig=${window.conflict === 'sample' ? 'a%23c' : 'a%23b'}#init",BYTERANGE="4@0"
+            #EXT-X-MAP:URI="video.mp4?sig=${['sample', 'redirect'].includes(window.conflict) ? 'a%23c' : 'a%23b'}#init",BYTERANGE="4@0"
             #EXTINF:1,
             #EXT-X-BYTERANGE:4@4
             video.mp4?sig=a%23b#first
@@ -234,21 +243,28 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
             video.mp4?sig=a%23b#second
             #EXT-X-ENDLIST`);
                 const [, start, end] = /^bytes=(\\d+)-(\\d+)$/.exec(options.headers.Range).map(Number);
-                const total = window.conflict === 'total' && start === 8 ? 16 : 12;
+                const total = window.conflict === 'tracks' || (window.conflict === 'total' && start === 8) ? 16 : 12;
                 const headers = { 'Content-Range': `bytes ${start}-${end}/${total}` };
                 if (end === 5 && window.conflict === 'sample') headers.ETag = '"old"';
                 if (end === 3 && window.conflict === 'sample') headers.ETag = '"init"';
                 if (end === 3 && window.conflict === 'map') headers.ETag = '"old"';
-                if (end >= 7) {
-                    window.isPayloadRequested = true;
-                    headers.ETag = end === 7 && window.conflict === 'segment' ? '"old"' : '"new"';
+                if (window.conflict === 'redirect') {
+                    if (start === 0) window.isConflictRequested = true;
+                    headers.ETag = start === 0 ? '"old"' : '"new"';
+                } else if (end >= 7) {
+                    if (window.conflict !== 'tracks' || start === 12) window.isConflictRequested = true;
+                    headers.ETag = start === 12 || (end === 7 && window.conflict === 'segment') ? '"old"' : '"new"';
                 }
-                return new Response(new Uint8Array(end - start + 1), { status: 206, headers });
+                const response = new Response(new Uint8Array(end - start + 1), { status: 206, headers });
+                if (window.conflict === 'redirect') Object.defineProperties(response, {
+                    url: { value: 'https://example.com/shared.mp4' }, redirected: { value: true }
+                });
+                return response;
             };
             """)
-        let url = source.url.deletingLastPathComponent().appendingPathComponent("video.m3u8")
-        for conflict in ["sample", "map", "segment", "total"] {
-            _ = try await webView.evaluateJavaScript("window.isPayloadRequested = false; window.conflict = '\(conflict)'")
+        for conflict in ["sample", "map", "segment", "total", "redirect", "tracks"] {
+            let url = source.url.deletingLastPathComponent().appendingPathComponent(conflict == "tracks" ? "master.m3u8" : "video.m3u8")
+            _ = try await webView.evaluateJavaScript("window.isConflictRequested = false; window.conflict = '\(conflict)'")
             let media = try await Downloader.probe(FoundMedia(url: url, kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
             let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
             defer { try? FileManager.default.removeItem(at: output) }
@@ -256,8 +272,8 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
                 _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
                 XCTFail("Saved conflicting HLS versions: \(conflict)")
             } catch is Downloader.InvalidRange {}
-            let isPayloadRequested = try await webView.evaluateJavaScript("window.isPayloadRequested")
-            XCTAssertEqual(isPayloadRequested as? Bool, true, "Unexpected conflict before payload: \(conflict)")
+            let isConflictRequested = try await webView.evaluateJavaScript("window.isConflictRequested")
+            XCTAssertEqual(isConflictRequested as? Bool, true, "Rejected before the conflicting range: \(conflict)")
             XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
         }
     }
