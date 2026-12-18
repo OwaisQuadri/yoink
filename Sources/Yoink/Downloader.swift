@@ -341,8 +341,8 @@ enum Downloader {
         return failed?.host
     }
 
-    static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
-        let result = try await getResponse(media, url, range: range, isProbe: isProbe, purpose: isSample ? .sample : .payload, fileSize: fileSize)
+    static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil, route: [URL] = []) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+        let result = try await getResponse(media, url, range: range, isProbe: isProbe, purpose: isSample ? .sample : .payload, fileSize: fileSize, route: route)
         return (result.data, result.total, result.isPartial)
     }
 
@@ -632,14 +632,15 @@ enum Downloader {
         var headers: [String: String] = [:]
         var selectedAudioLanguage: String?
         var subtitles = media.subtitles
+        var subtitleRoutes: [URL: [URL]] = [:]
         var timeline = TransportTimeline.available([])
         var versions: [Substring: FileVersion] = [:]
         switch media.kind {
         case .hls:
-            let tracks: [(track: HLSTrack, route: [URL])]
-            let renditions: [RemoteSubtitle]
-            (tracks, renditions, selectedAudioLanguage) = try await hlsTracks(media)
-            subtitles += renditions
+            let (tracks, selection) = try await hlsTracks(media)
+            selectedAudioLanguage = selection.selectedAudioLanguage
+            subtitles += selection.subtitles
+            for rendition in selection.subtitles { subtitleRoutes[rendition.url] = selection.masterRoute }
             await MainActor.run { tracker.total = tracks.reduce(0) { $0 + $1.track.segments.count } }
             var files: [String] = []
             for (index, input) in tracks.enumerated() {
@@ -694,7 +695,7 @@ enum Downloader {
         var seen = Set<URL>()
         for remote in subtitles where seen.insert(remote.url).inserted {
             do {
-                sourceTracks.append(try await WebCaptions.download(remote, media: media, work: work, timeline: timeline, presentationShift: presentationShift))
+                sourceTracks.append(try await WebCaptions.download(remote, media: media, route: subtitleRoutes[remote.url] ?? [], work: work, timeline: timeline, presentationShift: presentationShift))
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -738,7 +739,7 @@ enum Downloader {
         )
     }
 
-    private static func hlsTracks(_ media: FoundMedia) async throws -> ([(track: HLSTrack, route: [URL])], [RemoteSubtitle], String?) {
+    private static func hlsTracks(_ media: FoundMedia) async throws -> ([(track: HLSTrack, route: [URL])], HLSSelection) {
         let selection = try await resolveHLS(media, isProbe: false)
         var tracks = [(track: selection.video, route: selection.videoRoute)]
         if let url = selection.audio {
@@ -746,7 +747,7 @@ enum Downloader {
             let playlist = try await getResponse(media, url, isSourceRequest: true, route: &route)
             tracks.append((try HLS.parseTrack(String(decoding: playlist.data, as: UTF8.self), base: playlist.url), route))
         }
-        return (tracks, selection.subtitles, selection.selectedAudioLanguage)
+        return (tracks, selection)
     }
 
     private enum FileSample {

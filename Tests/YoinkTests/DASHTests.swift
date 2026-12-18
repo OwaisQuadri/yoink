@@ -9,7 +9,7 @@ struct DASHTests {
     @Test(arguments: ["public", "stream", "analytics", "rangeRefused", "hlsRangeRefused", "lateNative", "lateFrame", "preview", "login",
                       "streamSharedPort", "unhintedSharedPort", "hlsSharedPort", "streamMatchingPort",
                       "dashSharedHop", "streamSharedHop", "playlistSharedPort", "variantSharedPort", "audioSharedPort",
-                      "masterSharedPort", "masterSharedHop", "playlistGrantRedirect", "segmentGrantRedirect",
+                      "masterSharedPort", "masterSharedHop", "captionSharedPort", "playlistGrantRedirect", "segmentGrantRedirect",
                       "analyticsRedirect", "filePort", "nativeGrantRedirect", "nativePublicPort", "playlistPort", "laterGrantRedirect",
                       "redirect", "matchingRedirect", "loginRedirect", "grantRedirect", "matchingPort", "previewPort", "sharedPortCookie", "entity"])
     func probeRequiresTheSamePublicManifest(_ name: String) async throws {
@@ -19,7 +19,8 @@ struct DASHTests {
         let isSharedStream = ["streamSharedPort", "unhintedSharedPort", "hlsSharedPort"].contains(name)
         let isLateReport = name == "lateNative" || name == "lateFrame"
         let isSharedHop = name == "dashSharedHop" || name == "streamSharedHop"
-        let isRedirectedMaster = name == "masterSharedPort" || name == "masterSharedHop"
+        let isCaptionSharedPort = name == "captionSharedPort"
+        let isRedirectedMaster = name == "masterSharedPort" || name == "masterSharedHop" || isCaptionSharedPort
         let isChildPlaylist = isRedirectedMaster || name == "variantSharedPort" || name == "audioSharedPort"
         let isSegmentGrant = name == "segmentGrantRedirect"
         let isNativePlaylist = isSegmentGrant || name == "playlistGrantRedirect"
@@ -40,7 +41,7 @@ struct DASHTests {
                 "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=\(seconds)", "-c:v", "mpeg4", "-f", "matroska", "-"
             ])
         }
-        let episode = name == "grantRedirect" || isFileRedirect || isGrantedPlaylist ? try await clip(seconds: 1) : nil
+        let episode = name == "grantRedirect" || isFileRedirect || isGrantedPlaylist || isCaptionSharedPort ? try await clip(seconds: 1) : nil
         let preview = name == "filePort" || isNativeRedirect || isGrantedPlaylist ? try await clip(seconds: 0.2) : nil
         let listener = try NWListener(using: parameters, on: .any)
         defer { listener.cancel() }
@@ -106,6 +107,17 @@ struct DASHTests {
                             isDestinationCookie ? "episode.ts" : "preview.ts"
                         }
                         body = "#EXTM3U\n#EXTINF:1,\n\(segment)\n#EXT-X-ENDLIST"
+                    } else if isCaptionSharedPort && isRedirected {
+                        body = """
+                            #EXTM3U
+                            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="../watch/captions.vtt"
+                            #EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES="subs"
+                            variant.m3u8
+                            """
+                    } else if isCaptionSharedPort && headers.hasPrefix("get /outside/variant.m3u8 ") {
+                        body = "#EXTM3U\n#EXTINF:1,\nepisode.ts\n#EXT-X-ENDLIST"
+                    } else if isCaptionSharedPort && headers.hasPrefix("get /watch/captions.vtt ") {
+                        body = "WEBVTT\n\n00:00:00.100 --> 00:00:00.900\nEpisode\n"
                     } else if isRedirectedMaster {
                         body = ""
                         if isRedirected {
@@ -206,9 +218,14 @@ struct DASHTests {
             try #require(media.headers["Cookie"] == "fixture=1")
         }
 
-        if isFileRedirect || isGrantedPlaylist {
+        if isFileRedirect || isGrantedPlaylist || isCaptionSharedPort {
             media = try await Downloader.probe(media)
-            #expect(media.kind == (isGrantedPlaylist ? .hls : .file))
+            #expect(media.kind == (isPlaylist ? .hls : .file))
+            if isCaptionSharedPort {
+                let caption = try #require(media.hlsSelection?.subtitles.first?.url)
+                #expect(caption.path == "/watch/captions.vtt")
+                #expect(caption.port == URL(string: location)?.port)
+            }
             if isNativePlaylist {
                 #expect(requests.withLock { $0.contains { $0.hasPrefix("get /outside/episode.ts ") } })
             }
@@ -232,14 +249,16 @@ struct DASHTests {
         } else {
             await #expect(throws: (any Error).self) { _ = try await Downloader.probe(media) }
         }
-        if name == "grantRedirect" || name == "filePort" || isNativeRedirect || isGrantedPlaylist {
+        if name == "grantRedirect" || name == "filePort" || isNativeRedirect || isGrantedPlaylist || isCaptionSharedPort {
             let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-dash-\(UUID().uuidString).mp4")
             defer { try? FileManager.default.removeItem(at: output) }
             if name == "grantRedirect" {
                 let sibling = try #require(URL(string: "/fallback.mkv", relativeTo: url)?.absoluteURL)
                 media.alternatives = [FoundMedia(url: sibling, kind: .file, title: "Episode", headers: [:])]
             }
-            _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+            let choice = isCaptionSharedPort ? SubtitleChoice(languages: .english, isGenerationEnabled: false) : .init(languages: [])
+            let warning = try await Downloader.save(media, to: output, subtitleChoice: choice, onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+            if isCaptionSharedPort { #expect(warning?.contains(SubtitleTrack.Source.web.rawValue) == true) }
             let inventory = try await MediaInventory.read(output)
             #expect(inventory.streams.contains { $0.codec_type == "video" })
             if name == "grantRedirect" {

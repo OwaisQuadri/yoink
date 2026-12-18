@@ -62,8 +62,8 @@ enum WebCaptions {
         return start..<(try SubtitleTime.add(start, length))
     }
 
-    static func download(_ remote: RemoteSubtitle, media: FoundMedia, work: URL, timeline: TransportTimeline, presentationShift: Int) async throws -> SubtitleTrack {
-        let (data, _, _) = try await Downloader.get(media, remote.url)
+    static func download(_ remote: RemoteSubtitle, media: FoundMedia, route: [URL] = [], work: URL, timeline: TransportTimeline, presentationShift: Int) async throws -> SubtitleTrack {
+        let (data, _, _) = try await Downloader.get(media, remote.url, route: route)
         let text = String(decoding: data, as: UTF8.self)
         let output = work.appendingPathComponent("web-\(UUID().uuidString).srt")
         if text.hasPrefix("#EXTM3U") {
@@ -89,10 +89,10 @@ enum WebCaptions {
                         throw YoinkError.downloadFailed("Invalid subtitle initialization section")
                     }
                     let range = try attributes["BYTERANGE"].map(byteRange)
-                    let (header, _, _) = try await Downloader.get(media, url, range: range)
+                    let (header, _, _) = try await Downloader.get(media, url, range: range, route: route)
                     initialization = String(decoding: header, as: UTF8.self)
                 } else if !line.hasPrefix("#"), let url = URL(string: String(line), relativeTo: remote.url)?.absoluteURL {
-                    let (segment, _, _) = try await Downloader.get(media, url)
+                    let (segment, _, _) = try await Downloader.get(media, url, route: route)
                     let vtt = String(decoding: segment, as: UTF8.self)
                     let epoch = epochs.last { $0.start <= segmentStart } ?? TransportEpoch(start: 0, transportStart: 0)
                     let content = vtt.contains("X-TIMESTAMP-MAP=") ? vtt : initialization + "\n\n" + vtt
