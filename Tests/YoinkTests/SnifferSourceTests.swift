@@ -1,3 +1,4 @@
+import AppKit
 import Testing
 import WebKit
 @testable import Yoink
@@ -169,15 +170,32 @@ struct SnifferSourceTests {
 
     @Test func nativePreloadNonePlaybackRevealsTheSourceOnPlaying() async throws {
         let sniffer = Sniffer()
+        sniffer.attach(to: NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1)))
         defer { sniffer.reset() }
         let media = try await find(in: """
-            <video muted preload="none"></video>
+            <video muted preload="none" src="about:blank"></video>
+            <canvas width="64" height="64"></canvas>
             <script>
             const video = document.querySelector('video');
-            const wavHeader = atob('UklGRmQfAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YUAfAAA=');
-            video.src = 'data:audio/wav;base64,' + btoa(wavHeader + String.fromCharCode(128).repeat(8000));
+            const canvas = document.querySelector('canvas');
+            const context = canvas.getContext('2d');
+            window.playbackEvents = [];
+            window.addEventListener('error', event => window.playbackEvents.push(event.message));
+            for (const name of ['play', 'playing', 'pause', 'error']) {
+                video.addEventListener(name, event => window.playbackEvents.push(`${name}:${event.isTrusted}`));
+            }
+            video.srcObject = canvas.captureStream(30);
+            let frame = 0;
+            const draw = () => {
+                context.fillStyle = frame++ % 2 ? 'black' : 'white';
+                context.fillRect(0, 0, canvas.width, canvas.height);
+            };
+            draw();
+            const timer = setInterval(draw, 33);
             video.addEventListener('playing', event => {
-                if (event.isTrusted) video.insertAdjacentHTML('beforeend', '<source src="main.mp4">');
+                if (!event.isTrusted) return;
+                clearInterval(timer);
+                video.insertAdjacentHTML('beforeend', '<source src="main.mp4">');
             }, { once: true });
             window.fetch = async () => new Response(new Uint8Array(16));
             </script>
@@ -341,6 +359,13 @@ struct SnifferSourceTests {
         let discovery = Task { try await sniffer.find(url) }
         let timeout = Task {
             try await Task.sleep(for: .seconds(20))
+            if isNativePlayback {
+                let state = try? await sniffer.webView.evaluateJavaScript("""
+                    JSON.stringify({ events: window.playbackEvents, paused: video.paused, readyState: video.readyState,
+                        networkState: video.networkState, error: video.error?.message, width: video.videoWidth })
+                    """) as? String
+                Issue.record("Native playback timed out: \(state ?? "no video state available")")
+            }
             discovery.cancel()
         }
         defer { timeout.cancel() }
