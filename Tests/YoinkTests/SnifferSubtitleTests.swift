@@ -16,7 +16,34 @@ import XCTest
         #expect(!arguments.contains("-cookies"))
         #expect(!arguments.contains { $0.contains("private") })
     }
-    #expect(MediaInventory.headerArguments(["Referer": "https://player.example/\r\nCookie: session=private"]).isEmpty)
+    let injected = ["Referer": "https://player.example/\r\nCookie: session=private"]
+    #expect(MediaInventory.headerArguments(injected, for: input) == ["-user_agent", Sniffer.userAgent])
+}
+
+@Test func dashProbeAndRemuxKeepVerifiedUserAgentWithoutPageHeaders() throws {
+    let input = "https://video.example/movie.mpd"
+    let output = URL(fileURLWithPath: "/video.mkv")
+    let cases: [[String: String]] = [[:], ["Referer": "about:srcdoc"]]
+    for headers in cases {
+        let probe = MediaInventory.probeArguments(input, headers: headers)
+        let remux = Downloader.remuxArguments([input], headers: headers, to: output)
+        for arguments in [probe, remux] {
+            let index = try #require(arguments.firstIndex(of: "-user_agent"))
+            #expect(arguments.dropFirst(index + 1).first == Sniffer.userAgent)
+            #expect(!arguments.contains("-headers"))
+        }
+    }
+}
+
+@Test func localProbeAndRemuxOmitHTTPOptions() {
+    let input = "/movie.mp4"
+    let headers = ["Origin": "https://player.example"]
+    let probe = MediaInventory.probeArguments(input, headers: headers)
+    let remux = Downloader.remuxArguments([input], headers: headers, to: URL(fileURLWithPath: "/video.mkv"))
+    for arguments in [probe, remux] {
+        #expect(!arguments.contains("-user_agent"))
+        #expect(!arguments.contains("-headers"))
+    }
 }
 
 @MainActor

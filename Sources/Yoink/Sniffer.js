@@ -10,7 +10,7 @@
   let nextVideoID = 0;
   let isStopped = false;
   let isHidden = true;
-  let server = { start: 0 };
+  let server = { start: 0, pending: 0 };
   const post = (kind, fields = {}) => {
     if (!isStopped) window.webkit.messageHandlers.yoink.postMessage({ kind, documentID, page: location.href, ...fields });
   };
@@ -32,8 +32,21 @@
       const isFresh = requestID > (lastOwnedRequest.get(url) ?? 0);
       post(kind, { url, isFresh });
     };
-    if (mediaPattern.test(url)) send('net');
-    return send;
+    const isKnown = mediaPattern.test(url);
+    if (isKnown) send('net');
+    let isPending = false;
+    const begin = () => {
+      if (isKnown || isPending || attempt !== server || isStopped) return false;
+      isPending = true;
+      if (++attempt.pending === 1) post('pending', { isPending: true });
+      return true;
+    };
+    const finish = () => {
+      if (!isPending) return;
+      isPending = false;
+      if (--attempt.pending === 0 && attempt === server) post('pending', { isPending: false });
+    };
+    return { send, begin, finish };
   };
 
   const originalFetch = window.fetch;
@@ -44,26 +57,73 @@
     if (input && typeof input === 'object') {
       try { if ('url' in input) url = requestURL.call(input); } catch {}
     }
-    const send = observeRequest(url);
-    return originalFetch.call(this, input, ...rest).then((response) => {
-      const type = response.headers.get('content-type') || '';
-      if (/mpegurl/i.test(type)) send?.('hls');
-      if (/dash\+xml/i.test(type)) send?.('dash');
+    const request = observeRequest(url);
+    const result = originalFetch.call(this, input, ...rest);
+    if (!request) return result;
+    request.begin();
+    return result.then((response) => {
+      try {
+        const type = response.headers.get('content-type') || '';
+        if (/mpegurl/i.test(type)) request.send('hls');
+        else if (/dash\+xml/i.test(type)) request.send('dash');
+      } catch {}
+      request.finish();
       return response;
+    }, error => {
+      request.finish();
+      throw error;
     });
   };
 
   const originalOpen = XMLHttpRequest.prototype.open;
+  const originalSend = XMLHttpRequest.prototype.send;
+  const requests = new WeakMap();
+  const requestEvents = ['readystatechange', 'load', 'error', 'timeout', 'abort'];
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    const send = observeRequest(url);
-    this.addEventListener('load', () => {
-      try {
-        const type = this.getResponseHeader('content-type') || '';
-        if (/mpegurl/i.test(type) || ((this.responseType === '' || this.responseType === 'text') && this.responseText.startsWith('#EXTM3U'))) send?.('hls');
-        else if (/dash\+xml/i.test(type)) send?.('dash');
-      } catch {}
-    }, { once: true });
-    return originalOpen.call(this, method, url, ...rest);
+    const previous = requests.get(this);
+    const request = observeRequest(url);
+    if (!request && !previous) return originalOpen.call(this, method, url, ...rest);
+    const complete = event => {
+      if (event && requests.get(this) !== request) return;
+      const isStateChange = event?.type === 'readystatechange';
+      if (isStateChange && this.readyState !== XMLHttpRequest.HEADERS_RECEIVED) return;
+      if (isStateChange || event?.type === 'load') {
+        try {
+          const type = this.getResponseHeader('content-type') || '';
+          if (/mpegurl/i.test(type)) request.send('hls');
+          else if (/dash\+xml/i.test(type)) request.send('dash');
+          else if (isStateChange) return;
+          else if ((this.responseType === '' || this.responseType === 'text') && this.responseText.startsWith('#EXTM3U')) request.send('hls');
+        } catch { if (isStateChange) return; }
+      }
+      for (const name of requestEvents) this.removeEventListener(name, complete, true);
+      if (requests.get(this) === request) requests.delete(this);
+      request.finish();
+    };
+    if (request) {
+      request.complete = complete;
+      requests.set(this, request);
+      for (const name of requestEvents) this.addEventListener(name, complete, true);
+    } else requests.delete(this);
+    try {
+      const result = originalOpen.call(this, method, url, ...rest);
+      previous?.complete();
+      return result;
+    } catch (error) {
+      request?.complete();
+      if (previous) requests.set(this, previous);
+      throw error;
+    }
+  };
+  XMLHttpRequest.prototype.send = function (...args) {
+    const request = requests.get(this);
+    if (!request?.begin()) return originalSend.apply(this, args);
+    try {
+      return originalSend.apply(this, args);
+    } catch (error) {
+      request.finish();
+      throw error;
+    }
   };
 
   const playSelectors = [
@@ -200,7 +260,7 @@
     }
   };
   window.__yoinkNextServer = () => {
-    server = { start: performance.now() };
+    server = { start: performance.now(), pending: 0 };
     seenResources.clear();
     lastOwnedRequest.clear();
     if (window === top) post('server');

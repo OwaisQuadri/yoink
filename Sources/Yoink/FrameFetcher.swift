@@ -4,6 +4,7 @@ import WebKit
 final class FrameFetcher {
     private static let script = """
         const controller = new AbortController();
+        const urls = [];
         let reader;
         const abort = () => {
             reader?.cancel().catch(() => {});
@@ -13,18 +14,20 @@ final class FrameFetcher {
         window.addEventListener(requestID, abort);
         try {
             let response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal, yoinkProbe: true });
+            urls.push(response.url || '');
             const isHiddenRange = isPrefixSample && response.status === 206 && !response.headers.has('content-range');
             if (isHiddenRange) {
                 response.body?.cancel().catch(() => {});
                 response = await fetch(url, { headers: {}, signal: controller.signal, yoinkProbe: true });
+                urls.push(response.url || '');
             }
             if ((isHiddenRange || !range) && response.ok && response.status !== 200) {
                 controller.abort();
-                return { isInvalidRange: true };
+                return { urls, isInvalidRange: true };
             }
             if (range && (response.status === 416 || (response.ok && response.status !== 206 && !(response.status === 200 && isPrefixSample)))) {
                 controller.abort();
-                return { isInvalidRange: true };
+                return { urls, isInvalidRange: true };
             }
             if (response.status !== 200 && response.status !== 206) {
                 controller.abort();
@@ -36,7 +39,7 @@ final class FrameFetcher {
             if (range) {
                 if (!response.body || (response.status === 206 && (!contentRange || Number(contentLength) > rangeLength))) {
                     controller.abort();
-                    return { isInvalidRange: true };
+                    return { urls, isInvalidRange: true };
                 }
                 reader = response.body.getReader();
                 const limit = response.status === 206 ? rangeLength + 1 : rangeLength;
@@ -59,7 +62,7 @@ final class FrameFetcher {
                     reader.cancel().catch(() => {});
                 }
                 controller.signal.throwIfAborted();
-                if (!count || count > rangeLength) return { isInvalidRange: true };
+                if (!count || count > rangeLength) return { urls, isInvalidRange: true };
                 bytes = bytes.subarray(0, count);
             } else {
                 bytes = new Uint8Array(await response.arrayBuffer());
@@ -69,7 +72,9 @@ final class FrameFetcher {
             for (let index = 0; index < bytes.length; index += 0x8000) {
                 binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
             }
-            return { status: response.status, contentRange, contentLength, data: btoa(binary) };
+            return { urls, status: response.status, contentRange, contentLength, data: btoa(binary) };
+        } catch {
+            return { urls };
         } finally {
             clearTimeout(timer);
             window.removeEventListener(requestID, abort);
@@ -85,6 +90,11 @@ final class FrameFetcher {
     }
 
     func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+        let result = try await fetchResponse(url, range: range, timeout: timeout, isSample: isSample, fileSize: fileSize) { _ in }
+        return (result.data, result.total, result.isPartial)
+    }
+
+    func fetchResponse(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool, fileSize: Int?, onResponse: @escaping @Sendable (URL) -> Void) async throws -> (data: Data, total: Int?, isPartial: Bool, url: URL) {
         let requested = try range.map { try Downloader.RequestedRange($0, isSample: isSample, fileSize: fileSize) }
         let requestID = UUID().uuidString
         let arguments: [String: Any] = [
@@ -101,13 +111,21 @@ final class FrameFetcher {
                     guard gate.pending != nil else { return }
                     do {
                         let result = try await webView.callAsyncJavaScript(Self.script, arguments: arguments, in: frame, contentWorld: .page)
-                        if (result as? [String: Any])?["isInvalidRange"] as? Bool == true { throw Downloader.InvalidRange() }
-                        guard let body = result as? [String: Any], let encoded = body["data"] as? String,
+                        guard gate.pending != nil else { return }
+                        guard let body = result as? [String: Any], let urls = body["urls"] as? [String] else { throw YoinkError.downloadFailed("The page refused the download") }
+                        var target = url
+                        for value in urls {
+                            guard let resolved = value.isEmpty ? url : URL(string: value), Downloader.isNetworkURL(resolved) else { throw YoinkError.noVideo }
+                            target = resolved
+                            onResponse(target)
+                        }
+                        if body["isInvalidRange"] as? Bool == true { throw Downloader.InvalidRange() }
+                        guard let encoded = body["data"] as? String,
                               let data = Data(base64Encoded: encoded) else { throw YoinkError.downloadFailed("The page refused the download") }
                         let status = body["status"] as? Int ?? 0
                         let response = try requested?.validate(status: status, contentRange: body["contentRange"] as? String, contentLength: body["contentLength"] as? String)
                         if let response, status == 206, data.count != response.length { throw Downloader.InvalidRange() }
-                        gate.take()?.resume(returning: (data, response?.total, status == 206))
+                        gate.take()?.resume(returning: (data, response?.total, status == 206, target))
                     } catch {
                         gate.take()?.resume(throwing: error)
                     }
@@ -129,9 +147,9 @@ final class FrameFetcher {
 
 @MainActor
 private final class Gate {
-    var pending: CheckedContinuation<(data: Data, total: Int?, isPartial: Bool), Error>?
+    var pending: CheckedContinuation<(data: Data, total: Int?, isPartial: Bool, url: URL), Error>?
 
-    func take() -> CheckedContinuation<(data: Data, total: Int?, isPartial: Bool), Error>? {
+    func take() -> CheckedContinuation<(data: Data, total: Int?, isPartial: Bool, url: URL), Error>? {
         defer { pending = nil }
         return pending
     }

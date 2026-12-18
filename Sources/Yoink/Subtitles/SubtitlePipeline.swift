@@ -14,17 +14,27 @@ struct MediaInventory: Decodable {
     let streams: [Stream]
     let format: Format
 
-    static func headerArguments(_ headers: [String: String]) -> [String] {
+    static func headerArguments(_ headers: [String: String], for input: String) -> [String] {
+        func isHTTPURL(_ value: String) -> Bool {
+            guard let url = URL(string: value), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil else { return false }
+            return (1...65535).contains(url.port ?? 80)
+        }
+
+        guard isHTTPURL(input) else { return [] }
+        var arguments = ["-user_agent", Sniffer.userAgent]
         var fields = ""
         for name in ["Origin", "Referer"] {
-            guard let value = headers[name], !value.contains(where: \.isNewline) else { continue }
+            guard let value = headers[name], value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
+                  isHTTPURL(value) else { continue }
             fields += "\(name): \(value)\r\n"
         }
-        return fields.isEmpty ? [] : ["-user_agent", Sniffer.userAgent, "-headers", fields]
+        if !fields.isEmpty { arguments += ["-headers", fields] }
+        return arguments
     }
 
     static func probeArguments(_ input: String, headers: [String: String]) -> [String] {
-        ["-v", "error"] + headerArguments(headers) + ["-show_streams", "-show_format", "-of", "json", input]
+        ["-v", "error"] + headerArguments(headers, for: input) + ["-show_streams", "-show_format", "-of", "json", input]
     }
 
     static func read(_ url: URL) async throws -> MediaInventory {
@@ -86,7 +96,7 @@ enum SubtitlePipeline {
             var track = SubtitleTrack(language: SubtitleLanguage.canonical(stream.tags?["language"]), source: .embedded)
             track.coverage = stream.disposition?.forced == 1 ? .forced : .full
             do {
-                _ = try await MediaCommand.run(Downloader.ffmpegURL, ["-v", "error", "-nostdin", "-y"] + MediaInventory.headerArguments(headers) + ["-i", input, "-map", "0:\(stream.index)", file.path])
+                _ = try await MediaCommand.run(Downloader.ffmpegURL, ["-v", "error", "-nostdin", "-y"] + MediaInventory.headerArguments(headers, for: input) + ["-i", input, "-map", "0:\(stream.index)", file.path])
                 guard (try String(contentsOf: file, encoding: .utf8)).contains(" --> ") else {
                     throw YoinkError.downloadFailed("The source caption track is empty")
                 }

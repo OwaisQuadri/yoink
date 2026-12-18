@@ -62,13 +62,38 @@ enum Downloader {
         }
     }
 
-    private final class RangeReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static func isNetworkURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+        return url.host?.isEmpty == false && url.user == nil && url.password == nil
+    }
+
+    private class RequestDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let media: FoundMedia
+        let isProbe: Bool
+
+        init(media: FoundMedia, isProbe: Bool) {
+            self.media = media
+            self.isProbe = isProbe
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
+            guard let target = request.url, Downloader.isNetworkURL(target) else { return nil }
+            var request = request
+            let cookie = media.requestHeaders(for: target)["Cookie"]
+            if isProbe { media.probeAccess?.record(target, cookie: cookie) }
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            return request
+        }
+    }
+
+    private final class RangeReceiver: RequestDelegate, URLSessionDataDelegate, @unchecked Sendable {
         let chunks = AsyncThrowingStream<Data, Error>.makeStream()
         private let requested: RequestedRange
         private var remaining = 0
 
-        init(_ requested: RequestedRange) {
+        init(_ requested: RequestedRange, media: FoundMedia, isProbe: Bool) {
             self.requested = requested
+            super.init(media: media, isProbe: isProbe)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
@@ -122,7 +147,12 @@ enum Downloader {
         MediaCommand.tool("ffmpeg")
     }
 
-    static func fetch(_ url: URL, headers: [String: String], range: Range<Int>? = nil, attempts: Int = 3, timeout: TimeInterval = 30, isSample: Bool = false, fileSize: Int? = nil) async throws -> (Data, HTTPURLResponse) {
+    private static func fetch(_ media: FoundMedia, _ url: URL, headers: [String: String], range: Range<Int>?, isProbe: Bool, isSample: Bool, fileSize: Int?) async throws -> (Data, HTTPURLResponse) {
+        func recordResponse(_ response: URLResponse?) {
+            guard isProbe, let target = response?.url, target != url, isNetworkURL(target) else { return }
+            media.probeAccess?.record(target, cookie: media.requestHeaders(for: target)["Cookie"])
+        }
+
         func validated(_ response: URLResponse) throws -> HTTPURLResponse {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw YoinkError.downloadFailed("The video server refused the request")
@@ -131,23 +161,26 @@ enum Downloader {
             return http
         }
 
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url, timeoutInterval: isProbe ? 10 : 30)
         request.setValue(Sniffer.userAgent, forHTTPHeaderField: "User-Agent")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         let requested = try range.map { try RequestedRange($0, isSample: isSample, fileSize: fileSize) }
         if let requested { request.setValue(requested.header, forHTTPHeaderField: "Range") }
         var lastError: Error = YoinkError.downloadFailed("Download failed")
-        for attempt in 0..<attempts {
+        for attempt in 0..<(isProbe ? 1 : 3) {
             try Task.checkCancellation()
             if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
             do {
                 if let requested {
-                    let receiver = RangeReceiver(requested)
+                    let receiver = RangeReceiver(requested, media: media, isProbe: isProbe)
                     let session = isSample ? URLSession.shared : rangeSession
                     let task = session.dataTask(with: request)
                     task.delegate = receiver
                     task.resume()
-                    defer { task.cancel() }
+                    defer {
+                        recordResponse(task.response)
+                        task.cancel()
+                    }
                     var data = Data(capacity: min(requested.range.count, 5 << 20))
                     for try await chunk in receiver.chunks.stream { data.append(chunk) }
                     try Task.checkCancellation()
@@ -155,7 +188,10 @@ enum Downloader {
                     guard let response = task.response else { throw URLError(.badServerResponse) }
                     return (data, try validated(response))
                 }
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let delegate = RequestDelegate(media: media, isProbe: isProbe)
+                let (data, response) = try await URLSession.shared.data(for: request, delegate: delegate)
+                recordResponse(response)
+                try Task.checkCancellation()
                 return (data, try validated(response))
             } catch let error as InvalidRange {
                 throw error
@@ -194,6 +230,12 @@ enum Downloader {
     }
 
     static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+        let result = try await getResponse(media, url, range: range, isProbe: isProbe, isSample: isSample, fileSize: fileSize)
+        return (result.data, result.total, result.isPartial)
+    }
+
+    private static func getResponse(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool, url: URL) {
+        guard isNetworkURL(url) else { throw YoinkError.noVideo }
         let headers = isProbe || media.fetcher == nil ? media.requestHeaders(for: url) : [:]
         if isProbe { media.probeAccess?.record(url, cookie: headers["Cookie"]) }
         if let fetcher = media.fetcher {
@@ -202,7 +244,9 @@ enum Downloader {
                 try Task.checkCancellation()
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
                 do {
-                    let result = try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isSample: isSample, fileSize: fileSize)
+                    let result = try await fetcher.fetchResponse(url, range: range, timeout: isProbe ? 10 : 120, isSample: isSample, fileSize: fileSize) { target in
+                        if isProbe, target != url { media.probeAccess?.record(target, cookie: media.requestHeaders(for: target)["Cookie"]) }
+                    }
                     try Task.checkCancellation()
                     return result
                 } catch let error as InvalidRange {
@@ -217,14 +261,17 @@ enum Downloader {
             }
             throw lastError
         }
-        let (data, response) = try await fetch(url, headers: headers, range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, isSample: isSample, fileSize: fileSize)
+        let (data, response) = try await fetch(media, url, headers: headers, range: range, isProbe: isProbe, isSample: isSample, fileSize: fileSize)
+        let target = response.url ?? url
+        guard isNetworkURL(target) else { throw YoinkError.noVideo }
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
-        return (data, total, response.statusCode == 206)
+        return (data, total, response.statusCode == 206, target)
     }
 
     @discardableResult
     static func probe(_ media: FoundMedia) async throws -> FoundMedia {
         var media = media
+        if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
         switch media.kind {
         case .file:
             if case .file(let layout) = try await fileSample(media, isProbe: true) {
@@ -234,7 +281,6 @@ enum Downloader {
             media.kind = .hls
             fallthrough
         case .hls:
-            if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
             let selection = try await resolveHLS(media, isProbe: true)
             guard let first = selection.video.segments.first else { throw YoinkError.noVideo }
             let range = first.byteRange?.prefix(2) ?? 0..<2
@@ -242,7 +288,6 @@ enum Downloader {
             _ = try await get(media, first.url, range: range, isProbe: true, isSample: first.byteRange == nil)
             media.hlsSelection = selection.isFinished ? selection : nil
         case .dash:
-            if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
             media.dashAccess = try await DASHAccess.verified(for: media)
         }
         return media
@@ -418,17 +463,17 @@ enum Downloader {
 
     private static func resolveHLS(_ media: FoundMedia, isProbe: Bool) async throws -> HLSSelection {
         if !isProbe, let selection = media.hlsSelection { return selection }
-        let (data, _, _) = try await get(media, media.url, isProbe: isProbe)
-        var text = String(decoding: data, as: UTF8.self)
+        var playlist = try await getResponse(media, media.url, isProbe: isProbe)
+        var text = String(decoding: playlist.data, as: UTF8.self)
         if isProbe, !text.hasPrefix("#EXTM3U") { throw YoinkError.noVideo }
-        let variant = HLS.isMaster(text) ? HLS.pickVariant(text, base: media.url) : nil
+        let variant = HLS.isMaster(text) ? HLS.pickVariant(text, base: playlist.url) : nil
         if let variant {
-            if isProbe { _ = try HLS.parseTrack(text, base: media.url) }
-            let (variantData, _, _) = try await get(media, variant.video, isProbe: isProbe)
-            text = String(decoding: variantData, as: UTF8.self)
+            if isProbe { _ = try HLS.parseTrack(text, base: playlist.url) }
+            playlist = try await getResponse(media, variant.video, isProbe: isProbe)
+            text = String(decoding: playlist.data, as: UTF8.self)
         }
         return HLSSelection(
-            video: try HLS.parseTrack(text, base: variant?.video ?? media.url),
+            video: try HLS.parseTrack(text, base: playlist.url),
             audio: variant?.audio,
             subtitles: variant?.subtitles ?? [],
             selectedAudioLanguage: variant?.selectedAudioLanguage,
@@ -440,8 +485,8 @@ enum Downloader {
         let selection = try await resolveHLS(media, isProbe: false)
         var tracks = [selection.video]
         if let url = selection.audio {
-            let (trackData, _, _) = try await get(media, url)
-            tracks.append(try HLS.parseTrack(String(decoding: trackData, as: UTF8.self), base: url))
+            let playlist = try await getResponse(media, url)
+            tracks.append(try HLS.parseTrack(String(decoding: playlist.data, as: UTF8.self), base: playlist.url))
         }
         return (tracks, selection.subtitles, selection.selectedAudioLanguage)
     }
@@ -565,7 +610,7 @@ enum Downloader {
     static func remuxArguments(_ inputs: [String], headers: [String: String], to output: URL) -> [String] {
         var arguments = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
         for input in inputs {
-            arguments += MediaInventory.headerArguments(headers) + ["-i", input]
+            arguments += MediaInventory.headerArguments(headers, for: input) + ["-i", input]
         }
         let audioInput = inputs.count > 1 ? 1 : 0
         arguments += ["-map", "0:V:0", "-map", "\(audioInput):a:0?"]

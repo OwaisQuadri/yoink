@@ -38,18 +38,17 @@ struct DASHAccess: Equatable {
             let (data, response) = try await access.fetch(target, session: session, cookie: nil)
             let next = try redirect(response)
             if let cookie, !cookie.isEmpty {
-                guard access.isSameOrigin(target), !cookie.contains(where: \.isNewline) else { throw YoinkError.noVideo }
+                guard !cookie.contains(where: \.isNewline) else { throw YoinkError.noVideo }
                 let (browserData, browserResponse) = try await access.fetch(target, session: session, cookie: cookie)
                 guard browserResponse.url == response.url, browserResponse.statusCode == response.statusCode,
                       try redirect(browserResponse) == next, next != nil || browserData == data else { throw YoinkError.noVideo }
             }
             guard let next else {
-                guard !data.isEmpty else { throw YoinkError.noVideo }
+                guard ManifestRoot.isMPD(data) else { throw YoinkError.noVideo }
                 return access
             }
             target = next
-            cookie = media.cookies.isEmpty ? nil : media.requestHeaders(for: target)["Cookie"]
-            media.probeAccess?.record(target, cookie: cookie)
+            cookie = try access.redirectCookie(for: target, media: media)
         }
         throw YoinkError.noVideo
     }
@@ -62,10 +61,26 @@ struct DASHAccess: Equatable {
         return next
     }
 
-    private func isSameOrigin(_ target: URL) -> Bool {
+    private func redirectCookie(for target: URL, media: FoundMedia) throws -> String? {
+        guard let storage = URLSessionConfiguration.ephemeral.httpCookieStorage else { throw YoinkError.noVideo }
+        for cookie in media.cookies { storage.setCookie(cookie) }
+        let scoped = storage.cookies(for: target) ?? []
+        let header = HTTPCookie.requestHeaderFields(with: scoped)["Cookie"]
+        media.probeAccess?.record(target, cookie: header)
+        guard !scoped.isEmpty else { return nil }
+        guard target.scheme?.lowercased() == url.scheme?.lowercased(), target.host?.lowercased() == url.host?.lowercased() else {
+            throw YoinkError.noVideo
+        }
         let defaultPort = url.scheme?.lowercased() == "https" ? 443 : 80
-        return target.scheme?.lowercased() == url.scheme?.lowercased() && target.host?.lowercased() == url.host?.lowercased()
-            && (target.port ?? defaultPort) == (url.port ?? defaultPort)
+        if (target.port ?? defaultPort) != (url.port ?? defaultPort) {
+            guard var source = URLComponents(url: url, resolvingAgainstBaseURL: true) else { throw YoinkError.noVideo }
+            source.port = target.port
+            guard let sourceURL = source.url else { throw YoinkError.noVideo }
+            let sourcePaths = Set((storage.cookies(for: sourceURL) ?? []).map(\.path))
+            guard scoped.allSatisfy({ $0.path != "/" && !sourcePaths.contains($0.path) }) else { throw YoinkError.noVideo }
+        }
+        guard let header, !header.isEmpty else { throw YoinkError.noVideo }
+        return header
     }
 
     private func fetch(_ target: URL, session: URLSession, cookie: String?) async throws -> (Data, HTTPURLResponse) {
@@ -89,6 +104,29 @@ struct DASHAccess: Equatable {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
         return (1...65535).contains(url.port ?? 80)
+    }
+
+    private final class ManifestRoot: NSObject, XMLParserDelegate {
+        private var isManifest: Bool?
+
+        static func isMPD(_ data: Data) -> Bool {
+            guard !data.contains(0), data.range(of: Data("<!DOCTYPE".utf8)) == nil else { return false }
+            let root = ManifestRoot()
+            let parser = XMLParser(data: data)
+            parser.shouldProcessNamespaces = true
+            parser.externalEntityResolvingPolicy = .never
+            parser.delegate = root
+            return parser.parse() && root.isManifest == true
+        }
+
+        func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+            parser.abortParsing()
+        }
+
+        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String]) {
+            guard isManifest == nil else { return }
+            isManifest = elementName == "MPD" && (namespaceURI == "urn:mpeg:dash:schema:mpd:2011" || (namespaceURI ?? "").isEmpty)
+        }
     }
 
     private final class ManifestDelegate: NSObject, URLSessionTaskDelegate {
