@@ -216,6 +216,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         webView.load(URLRequest(url: pageURL))
 
         var checks: [Candidate.Key: Check] = [:]
+        var previousFailures = Set<Candidate.Key>()
         var serverIndex = 0
         var isAnyServerSeen = false
         var isOutOfServers = false
@@ -231,13 +232,16 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             if let chosen = choices().first {
                 isAnyServerSeen = true
                 if let media = try await playableMedia(chosen, checks: &checks, events: events, deadline: deadline) { return media }
-                isSwitchDue = true
+                isSwitchDue = isSwitchDue || !previousFailures.contains(chosen.key)
             }
             if !isOutOfServers, isSwitchDue {
+                try Task.checkCancellation()
+                guard isPageVisible || Date() < deadline else { break }
                 serverIndex += 1
                 let isClicked = try await webView.callAsyncJavaScript(Self.clickServer, arguments: ["index": serverIndex], contentWorld: .page) as? Bool ?? false
                 log.info("server \(serverIndex) clicked: \(isClicked)")
                 if isClicked {
+                    previousFailures = Set(checks.compactMap { key, check in check.media == nil ? key : nil })
                     checks.removeAll()
                     lastChange = Date()
                 } else {
@@ -359,11 +363,14 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 }
             }
             let chosen = eligible.first { source in
-                guard let owner else { return true }
+                guard let owner, checks[source.key]?.media == nil else { return true }
                 return source.isSameVideo(as: owner) || source.isPreferred(over: owner) ||
                     (source.documentID == owner.documentID && source.videoID.isEmpty && (source.kind != .file || source.url == owner.url))
             }
-            if let chosen, owner == nil, !chosen.videoID.isEmpty { owner = chosen }
+            if let chosen, owner == nil, !chosen.videoID.isEmpty,
+               checks[chosen.key] != nil || checks.values.allSatisfy({ $0.media == nil }) {
+                owner = chosen
+            }
             if let chosen, checks[chosen.key] == nil {
                 var request = makeMedia(chosen, cookies: cookies)
                 request.probeAccess = ProbeAccess()
@@ -377,8 +384,9 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             let target = chosen ?? first
             guard formats[target.documentID] != nil else { return nil }
             let isPending = players.contains { player in
-                player.documentID == target.documentID && player.isPending &&
-                    (chosen?.videoID.isEmpty != false || player.videoID == target.videoID)
+                guard player.isPending else { return false }
+                return chosen?.kind != .hls || target.videoID.isEmpty ||
+                    (player.documentID == target.documentID && player.videoID == target.videoID)
             }
             let elapsed = started.duration(to: ContinuousClock.now)
             let isWaitingForScan = !scannedDocuments.contains(target.documentID) && elapsed < .seconds(1)

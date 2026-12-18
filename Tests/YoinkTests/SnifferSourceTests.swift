@@ -3,6 +3,7 @@ import Testing
 import WebKit
 @testable import Yoink
 
+@Suite(.serialized)
 @MainActor
 struct SnifferSourceTests {
     @Test func failedSourceFallsBackWithinTheSameVideoAndKeepsOnlyItsCaptions() async throws {
@@ -87,6 +88,34 @@ struct SnifferSourceTests {
                     document.body.insertAdjacentHTML('beforeend',
                         '<video preload="none" src="episode.m3u8"><track kind="captions" src="episode.vtt" srclang="en"></video>');
                 }
+                if (url.endsWith('episode.m3u8')) return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+                return new Response(new Uint8Array(16));
+            };
+            </script>
+            """, using: sniffer)
+
+        #expect(media.url.lastPathComponent == "episode.m3u8")
+        #expect(media.subtitles.map(\.url.lastPathComponent) == ["episode.vtt"])
+        #expect(media.alternatives.isEmpty)
+    }
+
+    @Test func pendingSecondPlayerUpgradesASettledPreviewWithItsOwnCaptions() async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none" src="preview.mp4"><track kind="captions" src="preview.vtt" srclang="en"></video>
+            <video preload="none" id="episode"></video>
+            <script>
+            const previewProbe = new Promise(resolve => { window.previewProbed = resolve; });
+            document.querySelector('#episode').play = async function () {
+                if (this.src) return;
+                await previewProbe;
+                await new Promise(resolve => setTimeout(resolve, 450));
+                this.src = 'episode.m3u8';
+                this.insertAdjacentHTML('beforeend', '<track kind="captions" src="episode.vtt" srclang="es">');
+            };
+            window.fetch = async url => {
+                if (url.endsWith('preview.mp4')) window.previewProbed();
                 if (url.endsWith('episode.m3u8')) return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
                 return new Response(new Uint8Array(16));
             };
@@ -272,6 +301,38 @@ struct SnifferSourceTests {
         #expect(media.subtitles.map(\.url.lastPathComponent) == ["movie.vtt"])
     }
 
+    @Test func failedUpgradeInAnotherDocumentKeepsTheWorkingIndependentPlaylist() async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <iframe srcdoc="<body></body>"></iframe>
+            <script>
+            window.addEventListener('load', () => {
+                const child = document.querySelector('iframe').contentWindow;
+                child.fetch = async url => {
+                    if (url.endsWith('episode.m3u8')) return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+                    document.body.insertAdjacentHTML('beforeend',
+                        '<video preload="none" src="missing.m3u8"><track kind="captions" src="missing.vtt" srclang="en"></video>');
+                    window.__yoinkScan();
+                    return new Response(new Uint8Array(2));
+                };
+                new child.XMLHttpRequest().open('GET', 'http://localhost:9/episode.m3u8');
+            });
+            window.fetch = async url => {
+                if (url.endsWith('missing.m3u8')) window.isUpgradeProbed = true;
+                return new Response(null, { status: 404 });
+            };
+            </script>
+            """, using: sniffer)
+
+        let isUpgradeProbed = try await sniffer.webView.evaluateJavaScript("window.isUpgradeProbed")
+        #expect(isUpgradeProbed as? Bool == true)
+        #expect(media.url.lastPathComponent == "episode.m3u8")
+        #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
+        #expect(media.subtitles.isEmpty)
+        #expect(media.alternatives.isEmpty)
+    }
+
     @Test func failedNetworkPlaylistKeepsItsUnownedReplacementWithoutBorrowingCaptions() async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
@@ -364,6 +425,33 @@ struct SnifferSourceTests {
         #expect(savedPayload as? String == (isBackupAvailable ? "backup.ts" : "working.mkv"))
         let inventory = try await MediaInventory.read(output)
         #expect(inventory.streams.contains { $0.codec_type == "video" })
+    }
+
+    @Test func unchangedFailedSourceDoesNotSkipTheDelayedReplacementOnServerTwo() async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none" src="missing.mp4"></video>
+            <button>Server 1</button><button id="second">Server 2</button><button id="third">Server 3</button>
+            <script>
+            const video = document.querySelector('video');
+            window.clicks = [];
+            document.querySelector('#second').onclick = () => {
+                window.clicks.push(2);
+                setTimeout(() => { video.src = 'second.mp4'; }, 450);
+            };
+            document.querySelector('#third').onclick = () => {
+                window.clicks.push(3);
+                video.src = 'third.mp4';
+            };
+            window.fetch = async url => url.endsWith('missing.mp4')
+                ? new Response(null, { status: 404 }) : new Response(new Uint8Array(16));
+            </script>
+            """, using: sniffer)
+
+        let clicks = try await sniffer.webView.evaluateJavaScript("window.clicks")
+        #expect(clicks as? [Int] == [2])
+        #expect(media.url.lastPathComponent == "second.mp4")
     }
 
     @Test func failedProbeRetriesTheUnchangedSourceAfterPlaybackSetsItsCookie() async throws {

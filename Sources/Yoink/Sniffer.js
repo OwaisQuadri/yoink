@@ -74,8 +74,11 @@
     return ![...document.querySelectorAll('*')].some(element => element.getAttributeNames().some(name => /^on/i.test(name)));
   };
   const report = (video, player) => {
-    const sources = [...video.querySelectorAll('source[src]')].map(source => source.src);
-    const current = video.srcObject ? '' : video.src || (!sources.length || sources.includes(video.currentSrc) ? video.currentSrc : '');
+    const selected = video.src || video.currentSrc;
+    const sources = video.srcObject || selected.startsWith('blob:') ? [] :
+      [...video.querySelectorAll('source[src]')].map(source => source.src);
+    const isPlaying = !video.paused && video.readyState >= video.HAVE_CURRENT_DATA;
+    const current = video.srcObject ? '' : video.src || (isPlaying || !sources.length || sources.includes(selected) ? selected : '');
     const tracks = [...video.querySelectorAll('track[kind="subtitles"], track[kind="captions"]')]
       .filter(track => track.src).map(track => ({ url: track.src, language: track.srclang }));
     const state = { videoID: player.id, current, sources, tracks, isPending: !!player.cancel };
@@ -178,7 +181,18 @@
   document.addEventListener('DOMContentLoaded', () => setTimeout(observe, 0), { once: true });
   const polling = setInterval(observe, 1000);
   const broadcast = (command) => {
-    for (let i = 0; i < window.frames.length; i++) window.frames[i].postMessage(command, '*');
+    for (let i = 0; i < window.frames.length; i++) {
+      const frame = window.frames[i];
+      if (command === '__yoinkNextServer') {
+        let reset;
+        try { reset = frame.__yoinkNextServer; } catch {}
+        if (typeof reset === 'function') {
+          reset();
+          continue;
+        }
+      }
+      frame.postMessage(command, '*');
+    }
   };
   window.__yoinkNextServer = () => {
     server = { start: performance.now() };
