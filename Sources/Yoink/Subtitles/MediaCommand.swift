@@ -59,7 +59,12 @@ enum MediaCommand {
                 let size = try handle.seekToEnd()
                 try handle.seek(toOffset: size > 4096 ? size - 4096 : 0)
                 let message = String(decoding: try handle.readToEnd() ?? Data(), as: UTF8.self)
-                throw YoinkError.downloadFailed(message.split(separator: "\n").last.map(String.init) ?? "Media processing failed")
+                let lines = message.split(separator: "\n")
+                if lines.contains("Stream map '' matches no streams."),
+                   lines.contains(where: { $0.hasPrefix("Failed to set value '0:V:0' for option 'map':") }) {
+                    throw YoinkError.noVideo
+                }
+                throw YoinkError.downloadFailed(lines.last.map(String.init) ?? "Media processing failed")
             }
             return data
         }

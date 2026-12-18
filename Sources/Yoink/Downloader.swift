@@ -552,7 +552,7 @@ enum Downloader {
             }
             arguments += ["-i", input]
         }
-        arguments += ["-map", "0:v:0?", "-map", "\(audioInput):a:0?"]
+        arguments += ["-map", "0:V:0", "-map", "\(audioInput):a:0?"]
         arguments += ["-c", "copy", "-f", "matroska", output.path]
         _ = try await MediaCommand.run(ffmpegURL, arguments)
     }
