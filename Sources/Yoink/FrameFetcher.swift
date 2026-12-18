@@ -17,15 +17,16 @@ final class FrameFetcher {
         const timer = setTimeout(abort, timeout);
         window.addEventListener(requestID, abort);
         try {
-            let response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal, yoinkProbe: true });
+            const options = { signal: controller.signal, yoinkProbe: true, redirect: isDASHProbe ? 'error' : 'follow' };
+            let response = await fetch(url, { ...options, headers: range ? { Range: range } : {} });
             recordResponse(response);
-            const isHiddenRange = isPrefixSample && response.status === 206 && !response.headers.has('content-range');
-            if (isHiddenRange) {
+            const isPlainRetry = isPrefixSample && ((response.status === 206 && !response.headers.has('content-range')) || (isManifestProbe && response.status === 416));
+            if (isPlainRetry) {
                 response.body?.cancel().catch(() => {});
-                response = await fetch(url, { headers: {}, signal: controller.signal, yoinkProbe: true });
+                response = await fetch(url, { ...options, headers: {} });
                 recordResponse(response);
             }
-            if ((isHiddenRange || !range) && response.ok && response.status !== 200) {
+            if ((isPlainRetry || !range) && response.ok && response.status !== 200) {
                 controller.abort();
                 return { ...route, isInvalidRange: true };
             }
@@ -109,12 +110,13 @@ final class FrameFetcher {
         return (result.data, result.total, result.isPartial)
     }
 
-    func fetchResponse(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool, fileSize: Int?, onRedirect: @escaping @Sendable (URL) -> Void) async throws -> Downloader.Response {
+    func fetchResponse(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool, fileSize: Int?, formatHint: FoundMedia.Kind? = nil, onRedirect: @escaping @Sendable (URL) -> Void) async throws -> Downloader.Response {
         let requested = try range.map { try Downloader.RequestedRange($0, isSample: isSample, fileSize: fileSize) }
         let requestID = UUID().uuidString
         let arguments: [String: Any] = [
             "url": url.absoluteString, "range": requested?.header ?? "", "timeout": Int(timeout * 1000),
             "isPrefixSample": isSample && range?.lowerBound == 0, "requestID": requestID,
+            "isManifestProbe": formatHint == .hls || formatHint == .dash, "isDASHProbe": formatHint == .dash,
             "rangeLength": range?.count ?? 0
         ]
         let gate = Gate()

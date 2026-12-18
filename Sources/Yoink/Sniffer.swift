@@ -8,6 +8,23 @@ final class ProbeAccess: @unchecked Sendable {
     private let lock = NSLock()
     private var cookiesByURL: [URL: String] = [:]
     private var isBrowserRedirected = false
+    private let isBrowserRefresh: Bool
+    private var isNativeChanged = false
+
+    init(isRefreshed: Bool = false) {
+        isBrowserRefresh = isRefreshed
+    }
+
+    var isRefreshed: Bool { isBrowserRefresh || isNativeAccessChanged }
+    var isNativeAccessChanged: Bool { lock.withLock { isNativeChanged } }
+
+    func beginNativeRefresh() -> Bool {
+        lock.withLock {
+            let isAllowed = !isBrowserRefresh && !isNativeChanged
+            isNativeChanged = true
+            return isAllowed
+        }
+    }
 
     func recordBrowserRedirect() {
         lock.withLock { isBrowserRedirected = true }
@@ -25,7 +42,7 @@ final class ProbeAccess: @unchecked Sendable {
         lock.withLock { cookiesByURL[url] = cookie ?? "" }
     }
 
-    fileprivate var cookieHeaders: [URL: String] {
+    var cookieHeaders: [URL: String] {
         lock.withLock { cookiesByURL }
     }
 }
@@ -42,6 +59,7 @@ struct FoundMedia {
     let title: String
     var headers: [String: String]
     var fetcher: FrameFetcher?
+    var formatHint: Kind?
     var subtitles: [RemoteSubtitle] = []
     var cookies: [HTTPCookie] = []
     var probeAccess: ProbeAccess?
@@ -130,7 +148,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         let frame: WKFrameInfo
 
         var kind: FoundMedia.Kind { responseKind ?? addressKind }
-        var probeKind: FoundMedia.Kind { addressKind == .file ? .file : kind }
+        var probeKind: FoundMedia.Kind { addressKind == kind ? addressKind : .file }
 
         var key: Key {
             Key(documentID: documentID, address: url.absoluteString.prefix { $0 != "#" })
@@ -181,7 +199,6 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         var checks: [UUID: Check] = [:]
         var needsRefresh = Set<Candidate.Key>()
         var refreshed = Set<Candidate.Key>()
-        var retired = Set<Candidate.Key>()
         var exhausted = Set<Candidate.Key>()
     }
 
@@ -421,12 +438,15 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             let active = Set(ranked.map(\.id))
             for (id, check) in attempt.checks where !active.contains(id) {
                 attempt.checks[id] = nil
-                if !check.source.videoID.isEmpty, !attempt.retired.insert(check.source.key).inserted {
+                if attempt.refreshed.contains(check.source.key) {
                     attempt.exhausted.insert(check.source.key)
+                } else if !check.source.videoID.isEmpty {
+                    attempt.needsRefresh.insert(check.source.key)
                 }
             }
             for source in ranked {
-                guard let check = attempt.checks[source.id], source.kind != check.source.kind, source.kind != check.media?.kind else { continue }
+                guard !attempt.refreshed.contains(source.key), let check = attempt.checks[source.id],
+                      source.kind != check.source.kind, source.kind != check.media?.kind else { continue }
                 if source.kind == .hls || (source.kind == .dash && check.source.kind == .file) {
                     attempt.checks[source.id] = nil
                 }
@@ -435,7 +455,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             ranked.sort { $0.isPreferred(over: $1, checks: checks) }
             let eligible = ranked.filter { source in
                 guard !attempt.exhausted.contains(source.key) else { return false }
-                guard let check = checks[source.id] else { return true }
+                guard let check = checks[source.id] else { return !attempt.refreshed.contains(source.key) }
                 return check.media != nil
             }
             if let previous = owner {
@@ -455,17 +475,18 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 owner = chosen
             }
             if let chosen, checks[chosen.id] == nil {
-                if attempt.needsRefresh.contains(chosen.key) {
-                    if isPending {
-                        _ = await iterator.next()
-                        continue
-                    }
-                    attempt.needsRefresh.remove(chosen.key)
-                    attempt.refreshed.insert(chosen.key)
+                if isPending, attempt.needsRefresh.contains(chosen.key) {
+                    _ = await iterator.next()
+                    continue
                 }
                 var request = makeMedia(chosen, cookies: cookies)
-                request.probeAccess = ProbeAccess()
+                let access = ProbeAccess(isRefreshed: attempt.needsRefresh.remove(chosen.key) != nil)
+                request.probeAccess = access
                 let media = try await probe(chosen, request: request)
+                if access.isRefreshed {
+                    attempt.refreshed.insert(chosen.key)
+                    if media == nil { attempt.exhausted.insert(chosen.key) }
+                }
                 attempt.checks[chosen.id] = Check(source: chosen, request: request, media: media)
                 isProbed = true
                 finalScan = nil
@@ -514,7 +535,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
 
     private func makeMedia(_ chosen: Candidate, cookies: [HTTPCookie]) -> FoundMedia {
         let headers = pageHeaders[chosen.documentID] ?? [:]
-        var media = FoundMedia(url: chosen.url, kind: chosen.probeKind, title: Self.cleanTitle(webView.title ?? ""), headers: headers)
+        var media = FoundMedia(url: chosen.url, kind: chosen.probeKind, title: Self.cleanTitle(webView.title ?? ""), headers: headers, formatHint: chosen.kind)
         media.replaceCookies(cookies)
         return media
     }

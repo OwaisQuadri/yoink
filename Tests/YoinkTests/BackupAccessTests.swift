@@ -5,7 +5,7 @@ import WebKit
 @MainActor
 struct BackupAccessTests {
     enum CookieChange: CaseIterable {
-        case duringBackupProbe, afterPlaylistHint, duringLastRefresh
+        case duringBackupProbe, afterPlaylistHint, afterPlaylistHintWithSibling, afterDASHHint, duringLastRefresh
     }
 
     @Test(arguments: CookieChange.allCases)
@@ -17,19 +17,25 @@ struct BackupAccessTests {
         defer { sniffer.reset() }
         sniffer.webView.configuration.userContentController.addScriptMessageHandler(BackupCookie(), contentWorld: .page, name: "grantAccess")
         let primary = change == .duringLastRefresh ? "" : "<source src=\"primary.m3u8\">"
-        let backupPath = change == .duringBackupProbe ? "/backup.m3u8" : "/backup"
+        let backupPath = switch change {
+        case .duringBackupProbe: "/backup.m3u8"
+        case .afterDASHHint: "/backup/stream.m3u8"
+        default: "/backup"
+        }
+        let sibling = change == .afterPlaylistHintWithSibling ? "<source src=\"real.m3u8\">" : ""
+        let isHinted = change == .afterPlaylistHint || change == .afterPlaylistHintWithSibling || change == .afterDASHHint
         let page = """
             <!doctype html>
             <base href="http://localhost:9/">
-            <video preload="none">\(primary)<source src="\(backupPath)"></video>
+            <video preload="none">\(primary)<source src="\(backupPath)">\(sibling)</video>
             <script>
             const video = document.querySelector('video');
             video.play = async () => {};
-            if (\(change == .afterPlaylistHint)) {
+            if (\(isHinted)) {
                 window.__yoinkScan();
                 const preview = new XMLHttpRequest();
-                preview.open('GET', '/backup');
-                preview.getResponseHeader = () => 'application/vnd.apple.mpegurl';
+                preview.open('GET', '\(backupPath)');
+                preview.getResponseHeader = () => '\(change == .afterDASHHint ? "application/dash+xml" : "application/vnd.apple.mpegurl")';
                 preview.dispatchEvent(new Event('load'));
             }
             const episode = Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0));
@@ -37,7 +43,7 @@ struct BackupAccessTests {
             window.fetch = async (url, options) => {
                 const path = new URL(url).pathname;
                 if (path === '/primary.m3u8') {
-                    if (\(change == .afterPlaylistHint)) await window.webkit.messageHandlers.grantAccess.postMessage('granted');
+                    if (\(isHinted)) window.isAuthorized = await window.webkit.messageHandlers.grantAccess.postMessage('granted');
                     return new Response('#EXTM3U\\n#EXTINF:1,\\n#EXT-X-BYTERANGE:16@0\\nprimary.ts\\n#EXT-X-ENDLIST');
                 }
                 if (path === '/backup') {
@@ -56,6 +62,9 @@ struct BackupAccessTests {
                 }
                 if (path === '/episode.ts' && options.headers.Range) window.requests.push('episode sample');
                 else if (path === '/primary.ts' || !options.headers.Range) window.requests.push(path);
+                if (path === '/real.m3u8' || (path === '/backup/stream.m3u8' && window.isAuthorized)) {
+                    return new Response('#EXTM3U\\n#EXTINF:1,\\n/episode.ts\\n#EXT-X-ENDLIST');
+                }
                 if (path === '/backup.m3u8') {
                     const segment = window.isAuthorized ? 'episode.ts' : 'preview.ts';
                     if (!window.isAuthorized) window.isAuthorized = await window.webkit.messageHandlers.grantAccess.postMessage(null);
@@ -70,8 +79,8 @@ struct BackupAccessTests {
         let url = try #require(URL(string: "data:text/html;base64,\(Data(page.utf8).base64EncodedString())"))
         let media = try await sniffer.find(url)
         try #require(media.url.path == "/primary.m3u8")
-        let backup = try #require(media.alternatives.first)
-        try #require(backup.url.path == backupPath && backup.probeAccess == nil)
+        let backup = try #require(media.alternatives.first { $0.url.path == backupPath })
+        try #require(backup.probeAccess == nil)
         if change != .duringBackupProbe { try #require(backup.headers["Cookie"] == "access=granted") }
 
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-backup-\(UUID().uuidString).mp4")
@@ -89,6 +98,9 @@ struct BackupAccessTests {
         let requests = try await sniffer.webView.evaluateJavaScript("window.requests")
         if change == .afterPlaylistHint {
             #expect(requests as? [String] == ["/primary.ts", "bytes=0-15", "whole backup"])
+        } else if isHinted {
+            let playlist = change == .afterPlaylistHintWithSibling ? "/real.m3u8" : backupPath
+            #expect((requests as? [String])?.filter { $0 != "bytes=0-15" } == ["/primary.ts", playlist, "episode sample", "/episode.ts"])
         } else {
             #expect(requests as? [String] == ["/primary.ts", "/backup.m3u8", "/backup.m3u8", "episode sample", "/episode.ts"])
         }
@@ -125,11 +137,43 @@ struct BackupAccessTests {
             let unrelated = try await Downloader.get(stream, target, range: 0..<16, isSample: true)
             #expect(unrelated.total == 32)
         }
+
+        let master = url.deletingLastPathComponent().appendingPathComponent("master.m3u8")
+        let reloaded = try await Downloader.probe(FoundMedia(url: master, kind: .hls, title: "Episode", headers: [:]))
+        #expect(reloaded.hlsSelection?.video.segments.first?.url.path == "/native-cookie/parts/episode.ts")
+        #expect(reloaded.hlsSelection?.video.sampleTotal == 32)
+
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        sniffer.webView.configuration.userContentController.addScriptMessageHandler(BackupCookie(), contentWorld: .page, name: "grantAccess")
+        var probes: [Bool] = []
+        NativeCookieProtocol.onProbe = { isAuthorized in
+            probes.append(isAuthorized)
+            if isAuthorized { sniffer.webView.evaluateJavaScript("window.finishPlayback()", completionHandler: nil) }
+        }
+        defer { NativeCookieProtocol.onProbe = nil }
+        let page = """
+            <base href="http://localhost:9/">
+            <video preload="none" src="/native-cookie/retry.mkv"><source src="/fallback.mkv"></video>
+            <script>
+            document.querySelector('video').play = async () => {
+                await new Promise(resolve => window.finishPlayback = resolve);
+                await window.webkit.messageHandlers.grantAccess.postMessage('playback');
+            };
+            window.fetch = async () => new Response(new Uint8Array(16));
+            </script>
+            """
+        let pageURL = try #require(URL(string: "data:text/html;base64,\(Data(page.utf8).base64EncodedString())"))
+        let fallback = try await sniffer.find(pageURL)
+        #expect(probes == [false, true])
+        #expect(fallback.url.path == "/fallback.mkv")
+        #expect(fallback.headers["Cookie"] == "access=playback")
     }
 }
 
 private final class NativeCookieProtocol: URLProtocol {
     static let headers = ["Set-Cookie": "access=granted; Path=/native-cookie/"]
+    @MainActor static var onProbe: ((Bool) -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "localhost" && request.url?.path.hasPrefix("/native-cookie/") == true
@@ -140,18 +184,33 @@ private final class NativeCookieProtocol: URLProtocol {
     override func startLoading() {
         let isPlaylist = request.url?.pathExtension == "m3u8"
         let isAuthorized = request.value(forHTTPHeaderField: "Cookie") == "access=granted"
+        if request.url?.lastPathComponent == "retry.mkv" {
+            DispatchQueue.main.async { Self.onProbe?(isAuthorized) }
+        }
         let count = request.value(forHTTPHeaderField: "Range") == "bytes=0-1" ? 2 : 16
-        var headers = ["Content-Range": "bytes 0-\(count - 1)/\(isAuthorized ? 64 : 32)"]
-        if request.url?.pathExtension == "mkv" { headers["Set-Cookie"] = Self.headers["Set-Cookie"] }
-        if isPlaylist { headers = ["Set-Cookie": "access=granted; Path=/native-cookie/parts/"] }
+        var headers: [String: String] = [:]
+        let data: Data
+        switch request.url?.lastPathComponent {
+        case "master.m3u8":
+            data = Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariants/video.m3u8".utf8)
+        case "video.m3u8":
+            data = Data("#EXTM3U\n#EXTINF:1,\n../parts/\(isAuthorized ? "episode" : "preview").ts\n#EXT-X-ENDLIST".utf8)
+        case "playlist.m3u8":
+            data = Data("#EXTM3U\n#EXTINF:1,\nparts/episode.ts\n#EXT-X-ENDLIST".utf8)
+            headers["Set-Cookie"] = "access=granted; Path=/native-cookie/parts/"
+        default:
+            data = Data(repeating: 0x42, count: count)
+            headers["Content-Range"] = "bytes 0-\(count - 1)/\(isAuthorized ? 64 : 32)"
+            if request.url?.pathExtension == "mkv" { headers["Set-Cookie"] = Self.headers["Set-Cookie"] }
+            if request.url?.lastPathComponent == "preview.ts" { headers["Set-Cookie"] = "access=granted; Path=/native-cookie/variants/" }
+        }
         guard !request.httpShouldHandleCookies, let url = request.url,
               let response = HTTPURLResponse(url: url, statusCode: isPlaylist ? 200 : 206, httpVersion: nil, headerFields: headers) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        let playlist = "#EXTM3U\n#EXTINF:1,\nparts/episode.ts\n#EXT-X-ENDLIST"
-        client?.urlProtocol(self, didLoad: isPlaylist ? Data(playlist.utf8) : Data(repeating: 0x42, count: count))
+        client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -162,8 +221,9 @@ private final class NativeCookieProtocol: URLProtocol {
 private final class BackupCookie: NSObject, WKScriptMessageHandlerWithReply {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
         let value = message.body as? String
+        let path = value == nil || value == "playback" ? "/" : "/backup"
         guard let store = message.webView?.configuration.websiteDataStore.httpCookieStore,
-              let cookie = HTTPCookie(properties: [.domain: "localhost", .path: value == nil ? "/" : "/backup", .name: "access", .value: value ?? "granted"]) else {
+              let cookie = HTTPCookie(properties: [.domain: "localhost", .path: path, .name: "access", .value: value ?? "granted"]) else {
             replyHandler(nil, "Cannot grant backup access")
             return
         }

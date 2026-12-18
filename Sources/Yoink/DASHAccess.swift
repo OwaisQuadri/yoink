@@ -6,7 +6,8 @@ struct DASHAccess: Equatable {
     private let cookie: String?
 
     private init(_ media: FoundMedia) throws {
-        guard MediaInventory.isHTTPURL(media.url) else { throw YoinkError.noVideo }
+        guard MediaInventory.isHTTPURL(media.url),
+              media.probeAccess?.nativeCookieStorage?.cookies(for: media.url)?.isEmpty != false else { throw YoinkError.noVideo }
         url = media.url
         headers = MediaInventory.pageHeaders(media.headers)
         let scoped = media.requestHeaders(for: media.url).filter { name, value in
@@ -53,6 +54,11 @@ struct DASHAccess: Equatable {
         throw YoinkError.noVideo
     }
 
+    static func checkPrefixRedirect(_ response: HTTPURLResponse, to target: URL, for media: FoundMedia) throws {
+        guard try redirect(response) == target else { throw YoinkError.noVideo }
+        _ = try DASHAccess(media).redirectCookie(for: target, media: media)
+    }
+
     private static func redirect(_ response: HTTPURLResponse) throws -> URL? {
         if response.statusCode == 200 { return nil }
         guard [301, 302, 303, 307, 308].contains(response.statusCode),
@@ -64,7 +70,8 @@ struct DASHAccess: Equatable {
     }
 
     private func redirectCookie(for target: URL, media: FoundMedia) throws -> String? {
-        guard let storage = URLSessionConfiguration.ephemeral.httpCookieStorage else { throw YoinkError.noVideo }
+        guard media.probeAccess?.nativeCookieStorage?.cookies(for: target)?.isEmpty != false,
+              let storage = URLSessionConfiguration.ephemeral.httpCookieStorage else { throw YoinkError.noVideo }
         for cookie in media.cookies { storage.setCookie(cookie) }
         let scoped = storage.cookies(for: target) ?? []
         let header = HTTPCookie.requestHeaderFields(with: scoped)["Cookie"]

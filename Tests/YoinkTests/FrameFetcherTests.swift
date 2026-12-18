@@ -191,22 +191,28 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
                 window.requests.push(range ? `${name} ${range}` : name);
                 if (name.endsWith('.m3u8')) {
                     const revision = revisions[name] = (revisions[name] || 0) + 1;
-                    const part = `${name}-${revision}.mp4`;
+                    const part = `${name}-${name === 'same.m3u8' ? 1 : revision}.mp4`;
                     return new Response(`#EXTM3U
-            #EXT-X-MAP:URI="${part}",BYTERANGE="4@0"
+            #EXT-X-MAP:URI="${name === 'alias.m3u8' ? 'shared.mp4' : part}",BYTERANGE="4@0"
             #EXTINF:1,
             #EXT-X-BYTERANGE:4@4
             ${part}
             ${name === 'finished.m3u8' ? '#EXT-X-ENDLIST' : ''}`);
                 }
-                if (range === 'bytes=4-5') return new Response(new Uint8Array(2), { status: 206, headers: { 'Content-Range': 'bytes 4-5/8' } });
+                if (range === 'bytes=4-5') {
+                    const sample = new Response(new Uint8Array(2), { status: 206, headers: { 'Content-Range': 'bytes 4-5/8', ETag: '"old"' } });
+                    if (name.startsWith('alias')) Object.defineProperties(sample, {
+                        url: { value: 'https://example.com/shared.mp4' }, redirected: { value: true }
+                    });
+                    return sample;
+                }
                 if (name.startsWith('finished')) return new Response(new Uint8Array(8));
-                return new Response(new Uint8Array(4), { status: 206, headers: { 'Content-Range': 'bytes 0-3/8' } });
+                return new Response(new Uint8Array(4), { status: 206, headers: { 'Content-Range': 'bytes 0-3/8', ETag: '"new"' } });
             };
             """)
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: output) }
-        for name in ["finished.m3u8", "live.m3u8"] {
+        for name in ["finished.m3u8", "live.m3u8", "same.m3u8", "alias.m3u8"] {
             let url = source.url.deletingLastPathComponent().appendingPathComponent(name)
             let media = try await Downloader.probe(FoundMedia(url: url, kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
             do {
@@ -217,7 +223,9 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         let requests = try await webView.evaluateJavaScript("window.requests")
         XCTAssertEqual(try XCTUnwrap(requests as? [String]), [
             "finished.m3u8", "finished.m3u8-1.mp4 bytes=4-5", "finished.m3u8-1.mp4 bytes=0-3",
-            "live.m3u8", "live.m3u8-1.mp4 bytes=4-5", "live.m3u8", "live.m3u8-2.mp4 bytes=0-3", "live.m3u8-2.mp4 bytes=4-7"
+            "live.m3u8", "live.m3u8-1.mp4 bytes=4-5", "live.m3u8", "live.m3u8-2.mp4 bytes=0-3", "live.m3u8-2.mp4 bytes=4-7",
+            "same.m3u8", "same.m3u8-1.mp4 bytes=4-5", "same.m3u8", "same.m3u8-1.mp4 bytes=0-3",
+            "alias.m3u8", "alias.m3u8-1.mp4 bytes=4-5", "alias.m3u8", "shared.mp4 bytes=0-3"
         ])
     }
 
