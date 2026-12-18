@@ -61,35 +61,54 @@ struct BackupAccessTests {
         let refreshed = try await Downloader.probe(source)
         #expect(refreshed.fileLayout == .ranges(64))
         #expect(refreshed.cookies.isEmpty)
-        #expect(refreshed.nativeCookies.map(\.name) == ["access"])
         let payload = try await Downloader.get(refreshed, url, range: 0..<16, isSample: true)
         #expect(payload.total == 64)
 
         source.replaceCookies(HTTPCookie.cookies(withResponseHeaderFields: NativeCookieProtocol.headers, for: url))
         let checked = try await Downloader.probe(source)
         #expect(checked.fileLayout == .ranges(64))
+
+        let playlist = url.deletingLastPathComponent().appendingPathComponent("playlist.m3u8")
+        let playlistSource = FoundMedia(url: playlist, kind: .hls, title: "Episode", headers: [:])
+        let stream = try await Downloader.probe(playlistSource)
+        #expect(stream.hlsSelection?.video.sampleTotal == 64)
+        let part = try #require(stream.hlsSelection?.video.segments.first?.url)
+        let segment = try await Downloader.get(stream, part, range: 0..<16, isSample: true)
+        #expect(segment.total == 64)
+        let isolated = try await Downloader.get(playlistSource, part, range: 0..<16, isSample: true)
+        #expect(isolated.total == 32)
+        let otherOrigin = try #require(URL(string: "http://localhost:10/native-cookie/parts/episode.ts"))
+        for target in [otherOrigin, url.deletingLastPathComponent().appendingPathComponent("other.ts")] {
+            let unrelated = try await Downloader.get(stream, target, range: 0..<16, isSample: true)
+            #expect(unrelated.total == 32)
+        }
     }
 }
 
 private final class NativeCookieProtocol: URLProtocol {
-    static let headers = ["Set-Cookie": "access=granted; Path=/native-cookie/", "Content-Range": "bytes 0-15/64"]
+    static let headers = ["Set-Cookie": "access=granted; Path=/native-cookie/"]
 
     override class func canInit(with request: URLRequest) -> Bool {
-        request.url?.host == "localhost" && request.url?.path == "/native-cookie/episode.mkv"
+        request.url?.host == "localhost" && request.url?.path.hasPrefix("/native-cookie/") == true
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        var headers = Self.headers
-        if request.value(forHTTPHeaderField: "Cookie") != "access=granted" { headers["Content-Range"] = "bytes 0-15/32" }
+        let isPlaylist = request.url?.pathExtension == "m3u8"
+        let isAuthorized = request.value(forHTTPHeaderField: "Cookie") == "access=granted"
+        let count = request.value(forHTTPHeaderField: "Range") == "bytes=0-1" ? 2 : 16
+        var headers = ["Content-Range": "bytes 0-\(count - 1)/\(isAuthorized ? 64 : 32)"]
+        if request.url?.pathExtension == "mkv" { headers["Set-Cookie"] = Self.headers["Set-Cookie"] }
+        if isPlaylist { headers = ["Set-Cookie": "access=granted; Path=/native-cookie/parts/"] }
         guard !request.httpShouldHandleCookies, let url = request.url,
-              let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers) else {
+              let response = HTTPURLResponse(url: url, statusCode: isPlaylist ? 200 : 206, httpVersion: nil, headerFields: headers) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(repeating: 0x42, count: 16))
+        let playlist = "#EXTM3U\n#EXTINF:1,\nparts/episode.ts\n#EXT-X-ENDLIST"
+        client?.urlProtocol(self, didLoad: isPlaylist ? Data(playlist.utf8) : Data(repeating: 0x42, count: count))
         client?.urlProtocolDidFinishLoading(self)
     }
 

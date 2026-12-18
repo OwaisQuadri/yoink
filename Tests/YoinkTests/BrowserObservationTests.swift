@@ -116,8 +116,8 @@ struct BrowserObservationTests {
         #expect(player["current"] as? String == "http://localhost:9/active.mp4")
     }
 
-    @Test(arguments: ["json", "text", "arrayBuffer"])
-    func fetchStaysPendingUntilTheBodyHandlerReplacesThePreview(method: String) async throws {
+    @Test(arguments: ["json()", "text()", "arrayBuffer()", "clone().json()", "body.getReader().read()"])
+    func fetchStaysPendingUntilTheBodyHandlerReplacesThePreview(read: String) async throws {
         let messages = try await observe("""
             <video preload="none" src="preview.mp4"></video>
             <script>
@@ -125,10 +125,11 @@ struct BrowserObservationTests {
             const result = fetch('episode');
             result.then(async response => {
                 if (result !== original || response !== episode || response.bodyUsed) return;
-                const value = await response['\(method)']();
-                const text = value instanceof ArrayBuffer ? new TextDecoder().decode(value) : value;
+                const value = await response.\(read);
+                const bytes = value instanceof ArrayBuffer ? value : value.value;
+                const text = bytes ? new TextDecoder().decode(bytes) : value;
                 document.querySelector('video').src = typeof text === 'string' ? JSON.parse(text).src : text.src;
-                setTimeout(() => window.webkit.messageHandlers.yoink.postMessage({ kind: 'done' }), 0);
+                queueMicrotask(() => setTimeout(() => window.webkit.messageHandlers.yoink.postMessage({ kind: 'done' }), 0));
             });
             </script>
             """, beforeInjection: """
@@ -149,12 +150,13 @@ struct BrowserObservationTests {
         #expect((player["current"] as? String)?.hasSuffix("/episode.mp4") == true)
     }
 
-    @Test(arguments: ["stalled", "unused", "rejected"])
+    @Test(arguments: ["stalled", "unused", "rejected", "cancelled"])
     func onlyAnUnfinishedBodyReadKeepsFetchPending(outcome: String) async throws {
         let messages = try await observe("""
             <script>
             fetch('episode').then(response => {
-                if ('\(outcome)' !== 'unused') response.json().catch(() => {});
+                if ('\(outcome)' === 'cancelled') response.body.getReader().cancel();
+                else if ('\(outcome)' !== 'unused') response.json().catch(() => {});
                 setTimeout(() => window.webkit.messageHandlers.yoink.postMessage({ kind: 'done' }), 50);
             });
             </script>
@@ -177,7 +179,7 @@ struct BrowserObservationTests {
             late.open('GET', 'late');
             late.send();
             fetch('old');
-            window.__yoinkAccessChanged();
+            window.__yoinkAccessChanged(['https://example.invalid/first', 'late', 'old'].map(url => new URL(url, document.baseURI).href));
             first.dispatchEvent(new Event('load'));
             late.dispatchEvent(new Event('load'));
             const current = new XMLHttpRequest();

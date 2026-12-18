@@ -11,8 +11,10 @@
   let isStopped = false;
   let isHidden = true;
   let server = { start: 0, pending: 0 };
-  let access = 0;
-  window.__yoinkAccessChanged = () => { access++; };
+  const accessGenerations = new Map();
+  window.__yoinkAccessChanged = addresses => {
+    for (const url of addresses) accessGenerations.set(url, (accessGenerations.get(url) ?? 0) + 1);
+  };
   const withoutFragment = url => {
     const index = url.indexOf('#');
     return index < 0 ? url : url.slice(0, index);
@@ -39,10 +41,10 @@
       post(kind, { url, isFresh });
     };
     if (mediaPattern.test(url)) send('net');
-    let requestAccess = access;
+    let requestAccess = accessGenerations.get(url);
     let isClassified = false;
     const classify = (type, xhr) => {
-      if (isClassified || requestAccess !== access) return;
+      if (isClassified || requestAccess !== accessGenerations.get(url)) return;
       if (/mpegurl/i.test(type)) send('hls');
       else if (/dash\+xml/i.test(type)) send('dash');
       else if (xhr && (xhr.responseType === '' || xhr.responseType === 'text') && xhr.responseText.startsWith('#EXTM3U')) send('hls');
@@ -52,7 +54,7 @@
     let isPending = false;
     const begin = () => {
       if (isPending || attempt !== server || isStopped) return false;
-      requestAccess = access;
+      requestAccess = accessGenerations.get(url);
       isPending = true;
       if (++attempt.pending === 1) post('pending', { isPending: true });
       return true;
@@ -81,25 +83,39 @@
     const settled = () => setTimeout(() => {
       if (--pending === 0) request.finish();
     }, 0);
+    const track = promise => {
+      if (typeof promise?.then !== 'function') return;
+      if (!pending && !request.begin()) return;
+      pending++;
+      promise.then(settled, settled);
+    };
+    const observeBody = response => {
+      const wrap = (target, name, observe) => {
+        const method = target?.[name];
+        if (typeof method !== 'function') return;
+        Object.defineProperty(target, name, {
+          configurable: true, writable: true,
+          value: function (...args) {
+            const value = method.apply(this, args);
+            if (this === target && !isStopped) {
+              try { observe(value); } catch {}
+            }
+            return value;
+          }
+        });
+      };
+      for (const name of ['json', 'text', 'arrayBuffer', 'blob', 'formData', 'bytes']) wrap(response, name, track);
+      const observeStream = () => wrap(response.body, 'getReader', reader => track(reader.closed));
+      wrap(response, 'clone', clone => {
+        observeBody(clone);
+        observeStream();
+      });
+      observeStream();
+    };
     result.then(response => {
       try {
         request.classify(response.headers.get('content-type'));
-        for (const name of ['json', 'text', 'arrayBuffer', 'blob', 'formData', 'bytes']) {
-          const read = response[name];
-          if (typeof read !== 'function') continue;
-          Object.defineProperty(response, name, {
-            configurable: true, writable: true,
-            value: function (...args) {
-              const body = read.apply(this, args);
-              if (this === response && !isStopped && typeof body?.then === 'function') {
-                if (!pending) request.begin();
-                pending++;
-                body.then(settled, settled);
-              }
-              return body;
-            }
-          });
-        }
+        observeBody(response);
       } catch {}
       settled();
     }, settled);
@@ -293,6 +309,7 @@
     server = { start: performance.now(), pending: 0 };
     seenResources.clear();
     lastOwnedRequest.clear();
+    accessGenerations.clear();
     if (window === top) post('server');
     for (const player of players.values()) player.snapshot = null;
     queueMicrotask(scan);

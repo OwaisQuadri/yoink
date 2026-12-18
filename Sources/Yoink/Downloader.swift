@@ -18,8 +18,10 @@ final class ProgressTracker {
 
 enum Downloader {
     enum FileLayout: Equatable {
-        case whole
+        case wholeFile(strongETag: String?)
         case ranges(Int, strongETag: String? = nil)
+
+        static let whole = FileLayout.wholeFile(strongETag: nil)
     }
 
     typealias Response = (data: Data, total: Int?, isPartial: Bool, url: URL, strongETag: String?)
@@ -86,9 +88,10 @@ enum Downloader {
     }
 
     private static func nativeHeaders(_ media: FoundMedia, for url: URL) -> [String: String] {
-        guard !media.nativeCookies.isEmpty, sameOrigin(media.url, url) else { return media.requestHeaders(for: url) }
+        guard sameOrigin(media.url, url), let cookies = media.probeAccess?.nativeCookieStorage?.cookies(for: url),
+              !cookies.isEmpty else { return media.requestHeaders(for: url) }
         var scoped = media
-        scoped.cookies += media.nativeCookies
+        scoped.cookies += cookies
         return scoped.requestHeaders(for: url)
     }
 
@@ -96,16 +99,22 @@ enum Downloader {
         guard let header = response.value(forHTTPHeaderField: "Set-Cookie"), let url = response.url else { return }
         let issued = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: url)
         guard !issued.isEmpty else { throw YoinkError.noVideo }
+        let storage = media.probeAccess?.nativeCookieStorage
         var updated = media
-        updated.cookies += media.nativeCookies + issued
+        updated.cookies += (storage?.cookies ?? []) + issued
         var targets = [url, media.url]
         if (300..<400).contains(response.statusCode), let location = response.value(forHTTPHeaderField: "Location"),
            let target = URL(string: location, relativeTo: url)?.absoluteURL { targets.append(target) }
-        guard targets.contains(where: { (updated.requestHeaders(for: $0)["Cookie"] ?? "") != (nativeHeaders(media, for: $0)["Cookie"] ?? "") }) else { return }
-        guard isProbe, sameOrigin(url, media.url), issued.allSatisfy({ $0.domain.lowercased() == url.host?.lowercased() }) else {
-            throw YoinkError.noVideo
+        let isChanged = targets.contains { (updated.requestHeaders(for: $0)["Cookie"] ?? "") != (nativeHeaders(media, for: $0)["Cookie"] ?? "") }
+        guard sameOrigin(url, media.url), issued.allSatisfy({ $0.domain.lowercased() == url.host?.lowercased() }) else {
+            if isChanged { throw YoinkError.noVideo }
+            return
         }
-        throw NativeAccessChange(cookies: issued)
+        if isChanged {
+            guard isProbe else { throw YoinkError.noVideo }
+            throw NativeAccessChange(cookies: issued)
+        }
+        for cookie in issued { storage?.setCookie(cookie) }
     }
 
     private class RequestDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -288,8 +297,7 @@ enum Downloader {
 
     private static func getResponse(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> Response {
         guard isNetworkURL(url) else { throw YoinkError.noVideo }
-        let headers = isProbe || media.fetcher == nil ? media.requestHeaders(for: url) : [:]
-        if isProbe { media.probeAccess?.record(url, cookie: headers["Cookie"]) }
+        if isProbe { media.probeAccess?.record(url, cookie: media.requestHeaders(for: url)["Cookie"]) }
         if let fetcher = media.fetcher {
             var lastError: Error = YoinkError.downloadFailed("Download failed")
             for attempt in 0..<(isProbe ? 1 : 3) {
@@ -315,7 +323,7 @@ enum Downloader {
             }
             throw lastError
         }
-        let directHeaders = media.nativeCookies.isEmpty ? headers : nativeHeaders(media, for: url)
+        let directHeaders = nativeHeaders(media, for: url)
         let (data, response) = try await fetch(media, url, headers: directHeaders, range: range, isProbe: isProbe, isSample: isSample, fileSize: fileSize)
         let target = response.url ?? url
         guard isNetworkURL(target) else { throw YoinkError.noVideo }
@@ -331,7 +339,8 @@ enum Downloader {
             return try await probeCurrentAccess(media)
         } catch let change as NativeAccessChange {
             try Task.checkCancellation()
-            media.nativeCookies = change.cookies
+            guard let storage = media.probeAccess?.nativeCookieStorage else { throw YoinkError.noVideo }
+            for cookie in change.cookies { storage.setCookie(cookie) }
             do { return try await probeCurrentAccess(media) }
             catch is NativeAccessChange { throw YoinkError.noVideo }
         }
@@ -428,17 +437,17 @@ enum Downloader {
     private static func probeAlternative(_ media: FoundMedia) async throws -> FoundMedia {
         var request = media
         let fetcher = media.fetcher
-        let isChecked = fetcher?.backupKind != nil || media.fileLayout != nil || media.hlsSelection != nil || media.dashAccess != nil
+        let isChecked = media.probeAccess != nil || media.fileLayout != nil || media.hlsSelection != nil || media.dashAccess != nil
         var isRefreshed = fetcher?.isRefreshed == true
         if let fetcher {
             let cookies = await fetcher.cookies()
             try Task.checkCancellation()
-            if request.replaceCookies(cookies), isChecked {
+            if request.replaceCookies(cookies) {
                 guard !isRefreshed else { throw YoinkError.noVideo }
-                isRefreshed = true
+                isRefreshed = isChecked
                 request.kind = fetcher.backupKind ?? media.kind
             } else if isChecked {
-                if fetcher.isDirectBackup { request.fetcher = nil }
+                if fetcher.isDirectBackup || media.kind == .dash { request.fetcher = nil }
                 return request
             }
         } else if isChecked {
@@ -459,7 +468,10 @@ enum Downloader {
             guard let fetcher else { return try result.get() }
             let cookies = await fetcher.cookies()
             try Task.checkCancellation()
-            if request.replaceCookies(cookies) { continue }
+            if request.replaceCookies(cookies) {
+                request.kind = fetcher.backupKind ?? media.kind
+                continue
+            }
             var checked = try result.get()
             checked.replaceCookies(cookies)
             return checked
@@ -540,7 +552,8 @@ enum Downloader {
         let staged = work.appendingPathComponent("video.mkv")
         _ = try await MediaCommand.run(ffmpegURL, remuxArguments(inputs, headers: headers, to: staged))
         let stagedInventory = try await MediaInventory.read(staged)
-        guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }), video.codec_name != "vp8" else { throw YoinkError.noVideo }
+        guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }),
+              video.codec_name != "vp8", video.codec_name != "prores" else { throw YoinkError.noVideo }
         guard !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
         let videoStart = video.start_time.flatMap(Double.init) ?? 0
         let formatStart = stagedInventory.format.start_time.flatMap(Double.init) ?? 0
@@ -612,7 +625,7 @@ enum Downloader {
         let data = sample.data
         if data.starts(with: "#EXTM3U".utf8) { return .hls }
         guard let first = data.first, ![UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains(first) else { throw YoinkError.noVideo }
-        guard sample.isPartial, let size = sample.total else { return .file(.whole) }
+        guard sample.isPartial, let size = sample.total else { return .file(.wholeFile(strongETag: sample.strongETag)) }
         guard size <= 1 << 40 else { throw InvalidRange() }
         return .file(.ranges(size, strongETag: sample.strongETag))
     }
@@ -620,37 +633,44 @@ enum Downloader {
     static func fileTrack(_ media: FoundMedia) async throws -> HLSTrack {
         let sample = if let layout = media.fileLayout { FileSample.file(layout) } else { try await fileSample(media, isProbe: false) }
         guard case .file(let layout) = sample else { throw YoinkError.noVideo }
-        guard case .ranges(let size, let strongETag) = layout else {
-            return HLSTrack(segments: [HLSSegment(url: media.url, duration: 0, byteRange: nil, keyURL: nil, iv: nil)])
+        switch layout {
+        case .wholeFile(let strongETag):
+            let segment = HLSSegment(url: media.url, duration: 0, byteRange: nil, keyURL: nil, iv: nil)
+            return HLSTrack(segments: [segment], fileETag: strongETag)
+        case .ranges(let size, let strongETag):
+            let minimumRangeSize = media.fetcher == nil && media.kind == .file ? 128 << 10 : 256 << 10
+            let slots = size < 512 << 10 ? 1 : min(parallelRequests(media), size / minimumRangeSize)
+            let count = max(slots, 1 + (size - 1) / (5 << 20))
+            let (length, extra) = size.quotientAndRemainder(dividingBy: count)
+            let segments = (0..<count).map { index in
+                let start = index * length + min(index, extra)
+                let end = start + length + (index < extra ? 1 : 0)
+                return HLSSegment(url: media.url, duration: 0, byteRange: start..<end, keyURL: nil, iv: nil)
+            }
+            return HLSTrack(segments: segments, fileETag: strongETag)
         }
-        let minimumRangeSize = media.fetcher == nil && media.kind == .file ? 128 << 10 : 256 << 10
-        let slots = size < 512 << 10 ? 1 : min(parallelRequests(media), size / minimumRangeSize)
-        let count = max(slots, 1 + (size - 1) / (5 << 20))
-        let (length, extra) = size.quotientAndRemainder(dividingBy: count)
-        let segments = (0..<count).map { index in
-            let start = index * length + min(index, extra)
-            let end = start + length + (index < extra ? 1 : 0)
-            return HLSSegment(url: media.url, duration: 0, byteRange: start..<end, keyURL: nil, iv: nil)
-        }
-        return HLSTrack(segments: segments, fileETag: strongETag)
     }
 
     private static func download(_ track: HLSTrack, media: FoundMedia, to file: URL, tracker: ProgressTracker, isVideo: Bool = false) async throws -> TransportTimeline {
         FileManager.default.createFile(atPath: file.path, contents: nil)
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
-        var versions: [URL: (strongETag: String?, total: Int?, end: Int)] = [:]
+        func resource(_ url: URL) -> Substring {
+            url.absoluteString.prefix { $0 != "#" }
+        }
+        var versions: [Substring: (strongETag: String?, total: Int?, end: Int)] = [:]
         if let first = track.segments.first {
-            versions[first.url] = (track.fileETag, track.sampleTotal, 0)
+            versions[resource(first.url)] = (track.fileETag, track.sampleTotal, 0)
         }
         func checkVersion(_ segment: HLSSegment, strongETag: String?, total: Int?) throws {
-            let previous = versions[segment.url]
+            let key = resource(segment.url)
+            let previous = versions[key]
             if let tag = previous?.strongETag, let strongETag, tag != strongETag { throw InvalidRange() }
             if let size = previous?.total, let total, size != total { throw InvalidRange() }
             let end = max(previous?.end ?? 0, segment.byteRange?.upperBound ?? 0)
             let size = total ?? previous?.total
             if let size, end > size { throw InvalidRange() }
-            versions[segment.url] = (strongETag ?? previous?.strongETag, size, end)
+            versions[key] = (strongETag ?? previous?.strongETag, size, end)
         }
         if media.kind == .hls {
             for segment in track.segments where segment.byteRange != nil {
@@ -707,7 +727,7 @@ enum Downloader {
             for try await (index, data, strongETag, total) in group {
                 try Task.checkCancellation()
                 let segment = segments[index]
-                if versions[segment.url] != nil {
+                if versions[resource(segment.url)] != nil {
                     try checkVersion(segment, strongETag: strongETag, total: total)
                 }
                 active -= 1

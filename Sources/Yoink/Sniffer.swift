@@ -4,6 +4,7 @@ import WebKit
 let log = Logger(subsystem: "com.owaisquadri.yoink", category: "sniffer")
 
 final class ProbeAccess: @unchecked Sendable {
+    let nativeCookieStorage = URLSessionConfiguration.ephemeral.httpCookieStorage
     private let lock = NSLock()
     private var cookiesByURL: [URL: String] = [:]
     private var isBrowserRedirected = false
@@ -43,7 +44,6 @@ struct FoundMedia {
     var fetcher: FrameFetcher?
     var subtitles: [RemoteSubtitle] = []
     var cookies: [HTTPCookie] = []
-    var nativeCookies: [HTTPCookie] = []
     var probeAccess: ProbeAccess?
     var dashAccess: DASHAccess?
     var fileLayout: Downloader.FileLayout?
@@ -63,7 +63,6 @@ struct FoundMedia {
             target != url && (requestHeaders(for: target)["Cookie"] ?? "") != cookie
         }
         guard isHeaderChanged || isChildChanged || isRouteChanged else { return false }
-        nativeCookies = []
         probeAccess = nil
         dashAccess = nil
         fileLayout = nil
@@ -405,14 +404,16 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             }
             if !expired.isEmpty {
                 attempt.checks = attempt.checks.filter { !expired.contains($0.value.source.key) }
-                for frame in frames.values {
-                    _ = try? await webView.callAsyncJavaScript("window.__yoinkAccessChanged?.()", arguments: [:], in: frame, contentWorld: .page)
+                for (documentID, keys) in Dictionary(grouping: expired, by: \.documentID) {
+                    guard let frame = frames[documentID] else { continue }
+                    let addresses = keys.map { String($0.address) }
+                    _ = try? await webView.callAsyncJavaScript("window.__yoinkAccessChanged?.(addresses)", arguments: ["addresses": addresses], in: frame, contentWorld: .page)
+                    for key in keys { responseKinds[key] = nil }
                 }
-                for key in expired { responseKinds[key] = nil }
                 finalScan = nil
                 continue
             }
-            var ranked = choices(attempt: attempt)
+            var ranked = choices()
             let active = Set(ranked.map(\.id))
             for (id, check) in attempt.checks where !active.contains(id) {
                 attempt.checks[id] = nil
@@ -488,16 +489,16 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             guard let player = players.first(where: { $0.documentID == chosen.documentID && $0.videoID == chosen.videoID }) else { return media }
             media.subtitles = player.captions
             for sibling in eligible where chosen.isSameVideo(as: sibling) && chosen.key != sibling.key {
+                let addressKind = player.sources.first { $0.id == sibling.id }?.kind ?? sibling.kind
                 var backup: FoundMedia
                 if let previous = checks[sibling.id]?.media {
                     backup = previous
                     backup.replaceCookies(cookies)
-                    let addressKind = player.sources.first { $0.id == sibling.id }?.kind ?? sibling.kind
                     backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame, isDirectBackup: previous.fetcher == nil,
                                                   backupKind: addressKind, isRefreshed: attempt.refreshed.contains(sibling.key))
                 } else {
                     backup = makeMedia(sibling, cookies: cookies)
-                    if sibling.kind != .dash { backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame) }
+                    backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame, backupKind: addressKind)
                 }
                 backup.subtitles = player.captions
                 media.alternatives.append(backup)
@@ -544,11 +545,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         pendingDocuments.removeAll()
     }
 
-    private func choices(attempt: Attempt? = nil) -> [Candidate] {
+    private func choices() -> [Candidate] {
         (players.flatMap(\.sources) + network).map { source in
-            if source.kind == .file, let attempt, attempt.needsRefresh.contains(source.key) || attempt.refreshed.contains(source.key) {
-                return source
-            }
             var source = source
             source.kind = responseKinds[source.key] ?? source.kind
             return source

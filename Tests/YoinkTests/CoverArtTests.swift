@@ -3,12 +3,14 @@ import Testing
 @testable import Yoink
 
 struct CoverArtTests {
-    @Test func audioWithCoverArtRequiresARealVideoAlternative() async throws {
+    @Test func coverArtAndIncompatibleVideoFallBackToMP4CompatibleSibling() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-cover-art-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let audio = directory.appendingPathComponent("audio.mp4")
         let cover = directory.appendingPathComponent("cover.mp4")
+        let vp8 = directory.appendingPathComponent("vp8.ivf")
+        let proRes = directory.appendingPathComponent("prores.mov")
         let video = directory.appendingPathComponent("video.mp4")
         let output = directory.appendingPathComponent("saved.mp4")
         _ = try await MediaCommand.run(Downloader.ffmpegURL, [
@@ -18,8 +20,11 @@ struct CoverArtTests {
         ])
         let fixture = try await MediaInventory.read(audio)
         try #require(fixture.streams.compactMap(\.codec_name).sorted() == ["aac", "mjpeg"])
+        let vp8Frame = try #require(Data(base64Encoded: "REtJRgAAIABWUDgwEAAQAAEAAAABAAAAAQAAAAAAAAAfAAAAAAAAAAAAAAAQAgCdASoQABAAAEcIhYWImYSIAgIADA1gAP7/q1CA"))
+        try vp8Frame.write(to: vp8)
         _ = try await MediaCommand.run(Downloader.ffmpegURL, [
-            "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:d=1", "-c:v", "mpeg4", video.path
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:d=1", "-c:v", "mpeg4", video.path,
+            "-frames:v", "1", "-c:v", "prores", "-pix_fmt", "yuv422p10le", proRes.path
         ])
 
         try #require(URLProtocol.registerClass(CoverArtProtocol.self))
@@ -39,7 +44,7 @@ struct CoverArtTests {
         } catch YoinkError.noVideo {}
         #expect(!FileManager.default.fileExists(atPath: output.path))
 
-        media.alternatives = [source(cover), source(video)]
+        media.alternatives = [source(cover), source(vp8), source(proRes), source(video)]
         try await save(media)
         let saved = try await MediaInventory.read(output)
         #expect(saved.streams.filter { $0.codec_type == "video" }.compactMap(\.codec_name) == ["mpeg4"])

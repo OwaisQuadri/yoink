@@ -85,12 +85,15 @@ struct SnifferSourceTests {
         controller.addUserScript(script)
     }
 
-    @Test(arguments: ["/episode", "/episode?name=movie.mp4"])
-    func delayedPlaylistFetchOutranksTheWorkingPreviewAfterPlaybackSettles(address: String) async throws {
+    @Test(arguments: [("/episode", false), ("/episode?name=movie.mp4", false), ("/episode", true)])
+    func delayedPlaylistFetchOutranksTheWorkingPreviewAfterPlaybackSettles(address: String, isPreviewCookieChanged: Bool) async throws {
         let episode = try await videoFixture()
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
         try interceptPageFetch(sniffer)
+        if isPreviewCookieChanged {
+            sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
+        }
         let media = try await find(in: """
             <video preload="none" src="preview.mp4"><track kind="captions" src="preview.vtt" srclang="en"></video>
             <script>
@@ -105,6 +108,10 @@ struct SnifferSourceTests {
                 if (url.endsWith('episode.ts')) return new Response(video);
                 if (url === '\(address)') {
                     await previewProbe;
+                    if (\(isPreviewCookieChanged)) {
+                        window.previewCookie ??= window.webkit.messageHandlers.setCookie.postMessage('/preview.mp4');
+                        await window.previewCookie;
+                    }
                     await new Promise(resolve => setTimeout(resolve, 450));
                 }
                 return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST', {

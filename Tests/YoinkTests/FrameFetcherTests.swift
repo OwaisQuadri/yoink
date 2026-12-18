@@ -225,26 +225,30 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         let (webView, source) = try await loadFrame("""
             window.fetch = async (url, options) => {
                 if (url.endsWith('.m3u8')) return new Response(`#EXTM3U
-            #EXT-X-MAP:URI="video.mp4",BYTERANGE="4@0"
+            #EXT-X-MAP:URI="video.mp4?sig=${window.conflict === 'sample' ? 'a%23c' : 'a%23b'}#init",BYTERANGE="4@0"
             #EXTINF:1,
             #EXT-X-BYTERANGE:4@4
-            video.mp4
+            video.mp4?sig=a%23b#first
             #EXTINF:1,
             #EXT-X-BYTERANGE:4@8
-            video.mp4
+            video.mp4?sig=a%23b#second
             #EXT-X-ENDLIST`);
                 const [, start, end] = /^bytes=(\\d+)-(\\d+)$/.exec(options.headers.Range).map(Number);
                 const total = window.conflict === 'total' && start === 8 ? 16 : 12;
                 const headers = { 'Content-Range': `bytes ${start}-${end}/${total}` };
                 if (end === 5 && window.conflict === 'sample') headers.ETag = '"old"';
+                if (end === 3 && window.conflict === 'sample') headers.ETag = '"init"';
                 if (end === 3 && window.conflict === 'map') headers.ETag = '"old"';
-                if (end >= 7) headers.ETag = end === 7 && window.conflict === 'segment' ? '"old"' : '"new"';
+                if (end >= 7) {
+                    window.isPayloadRequested = true;
+                    headers.ETag = end === 7 && window.conflict === 'segment' ? '"old"' : '"new"';
+                }
                 return new Response(new Uint8Array(end - start + 1), { status: 206, headers });
             };
             """)
         let url = source.url.deletingLastPathComponent().appendingPathComponent("video.m3u8")
         for conflict in ["sample", "map", "segment", "total"] {
-            _ = try await webView.evaluateJavaScript("window.conflict = '\(conflict)'")
+            _ = try await webView.evaluateJavaScript("window.isPayloadRequested = false; window.conflict = '\(conflict)'")
             let media = try await Downloader.probe(FoundMedia(url: url, kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
             let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
             defer { try? FileManager.default.removeItem(at: output) }
@@ -252,6 +256,8 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
                 _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
                 XCTFail("Saved conflicting HLS versions: \(conflict)")
             } catch is Downloader.InvalidRange {}
+            let isPayloadRequested = try await webView.evaluateJavaScript("window.isPayloadRequested")
+            XCTAssertEqual(isPayloadRequested as? Bool, true, "Unexpected conflict before payload: \(conflict)")
             XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
         }
     }
@@ -259,24 +265,27 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
     func testSaveRejectsVersionChangeFromPrefixOrBetweenPieces() async throws {
         let (webView, source) = try await loadFrame("""
             window.fetch = async (url, options) => {
+                if (!options.headers.Range) return new Response(new Uint8Array(64), { headers: { ETag: '"new"' } });
+                if (window.conflict === 'whole') return new Response(new Uint8Array(64), { headers: { ETag: '"old"' } });
                 const [, start, end] = /^bytes=(\\d+)-(\\d+)$/.exec(options.headers.Range).map(Number);
-                const headers = { 'Content-Range': `bytes ${start}-${end}/524288` };
+                const total = window.conflict === 'unknown' ? '*' : 524288;
+                const headers = { 'Content-Range': `bytes ${start}-${end}/${total}` };
                 if (end === 15) {
-                    if (window.isPrefixTagged) headers.ETag = '"old"';
+                    if (window.conflict !== 'pieces') headers.ETag = '"old"';
                 } else {
-                    headers.ETag = !window.isPrefixTagged && start === 0 ? '"old"' : '"new"';
+                    headers.ETag = window.conflict === 'pieces' && start === 0 ? '"old"' : '"new"';
                 }
                 return new Response(new Uint8Array(end - start + 1).fill(headers.ETag === '"new"' ? 67 : 66), { status: 206, headers });
             };
             """)
-        for isPrefixTagged in [true, false] {
-            _ = try await webView.evaluateJavaScript("window.isPrefixTagged = \(isPrefixTagged)")
+        for conflict in ["prefix", "pieces", "whole", "unknown"] {
+            _ = try await webView.evaluateJavaScript("window.conflict = '\(conflict)'")
             let media = try await Downloader.probe(source)
             let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
             defer { try? FileManager.default.removeItem(at: output) }
             do {
                 _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
-                XCTFail("Saved conflicting file versions")
+                XCTFail("Saved conflicting file versions: \(conflict)")
             } catch is Downloader.InvalidRange {}
             XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: output.appendingPathExtension("part").path))
