@@ -88,9 +88,20 @@ final class FrameFetcher {
     private let webView: WKWebView
     private let frame: WKFrameInfo
 
-    init(webView: WKWebView, frame: WKFrameInfo) {
+    let isDirectBackup: Bool
+    let backupKind: FoundMedia.Kind?
+    let isRefreshed: Bool
+
+    init(webView: WKWebView, frame: WKFrameInfo, isDirectBackup: Bool = false, backupKind: FoundMedia.Kind? = nil, isRefreshed: Bool = false) {
         self.webView = webView
         self.frame = frame
+        self.isDirectBackup = isDirectBackup
+        self.backupKind = backupKind
+        self.isRefreshed = isRefreshed
+    }
+
+    func cookies() async -> [HTTPCookie] {
+        await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
     }
 
     func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {

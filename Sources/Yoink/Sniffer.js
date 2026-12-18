@@ -11,15 +11,21 @@
   let isStopped = false;
   let isHidden = true;
   let server = { start: 0, pending: 0 };
+  let access = 0;
+  window.__yoinkAccessChanged = () => { access++; };
+  const withoutFragment = url => {
+    const index = url.indexOf('#');
+    return index < 0 ? url : url.slice(0, index);
+  };
   const post = (kind, fields = {}) => {
-    if (!isStopped) window.webkit.messageHandlers.yoink.postMessage({ kind, documentID, page: location.href, ...fields });
+    if (!isStopped) window.webkit.messageHandlers.yoink.postMessage({ kind, documentID, page: withoutFragment(location.href), ...fields });
   };
   post('document');
   window.addEventListener('pagehide', () => post('gone'));
   const observeRequest = (raw) => {
     if (isStopped) return;
     let url;
-    try { url = new URL(String(raw), document.baseURI).href; } catch { return; }
+    try { url = withoutFragment(new URL(String(raw), document.baseURI).href); } catch { return; }
     if (!/^https?:/.test(url)) return;
     const attempt = server;
     for (const [video, player] of players) {
@@ -33,9 +39,20 @@
       post(kind, { url, isFresh });
     };
     if (mediaPattern.test(url)) send('net');
+    let requestAccess = access;
+    let isClassified = false;
+    const classify = (type, xhr) => {
+      if (isClassified || requestAccess !== access) return;
+      if (/mpegurl/i.test(type)) send('hls');
+      else if (/dash\+xml/i.test(type)) send('dash');
+      else if (xhr && (xhr.responseType === '' || xhr.responseType === 'text') && xhr.responseText.startsWith('#EXTM3U')) send('hls');
+      else return;
+      isClassified = true;
+    };
     let isPending = false;
     const begin = () => {
       if (isPending || attempt !== server || isStopped) return false;
+      requestAccess = access;
       isPending = true;
       if (++attempt.pending === 1) post('pending', { isPending: true });
       return true;
@@ -45,7 +62,7 @@
       isPending = false;
       if (--attempt.pending === 0 && attempt === server) post('pending', { isPending: false });
     };
-    return { send, begin, finish };
+    return { classify, begin, finish };
   };
 
   const originalFetch = window.fetch;
@@ -60,18 +77,33 @@
     const result = originalFetch.call(this, input, ...rest);
     if (!request) return result;
     request.begin();
-    return result.then((response) => {
+    let pending = 1;
+    const settled = () => setTimeout(() => {
+      if (--pending === 0) request.finish();
+    }, 0);
+    result.then(response => {
       try {
-        const type = response.headers.get('content-type') || '';
-        if (/mpegurl/i.test(type)) request.send('hls');
-        else if (/dash\+xml/i.test(type)) request.send('dash');
+        request.classify(response.headers.get('content-type'));
+        for (const name of ['json', 'text', 'arrayBuffer', 'blob', 'formData', 'bytes']) {
+          const read = response[name];
+          if (typeof read !== 'function') continue;
+          Object.defineProperty(response, name, {
+            configurable: true, writable: true,
+            value: function (...args) {
+              const body = read.apply(this, args);
+              if (this === response && !isStopped && typeof body?.then === 'function') {
+                if (!pending) request.begin();
+                pending++;
+                body.then(settled, settled);
+              }
+              return body;
+            }
+          });
+        }
       } catch {}
-      request.finish();
-      return response;
-    }, error => {
-      request.finish();
-      throw error;
-    });
+      settled();
+    }, settled);
+    return result;
   };
 
   const originalOpen = XMLHttpRequest.prototype.open;
@@ -88,16 +120,14 @@
       if (isStateChange && this.readyState !== XMLHttpRequest.HEADERS_RECEIVED) return;
       if (isStateChange || event?.type === 'load') {
         try {
-          const type = this.getResponseHeader('content-type') || '';
-          if (/mpegurl/i.test(type)) request.send('hls');
-          else if (/dash\+xml/i.test(type)) request.send('dash');
-          else if (!isStateChange && (this.responseType === '' || this.responseType === 'text') && this.responseText.startsWith('#EXTM3U')) request.send('hls');
+          request.classify(this.getResponseHeader('content-type'), isStateChange ? null : this);
         } catch {}
         if (isStateChange) return;
       }
       for (const name of requestEvents) this.removeEventListener(name, complete, true);
       if (requests.get(this) === request) requests.delete(this);
-      request.finish();
+      if (event) setTimeout(request.finish, 0);
+      else request.finish();
     };
     if (request) {
       request.complete = complete;
@@ -138,14 +168,14 @@
     return ![...document.querySelectorAll('*')].some(element => element.getAttributeNames().some(name => /^on/i.test(name)));
   };
   const report = (video, player) => {
-    const selected = video.src || video.currentSrc;
+    const selected = withoutFragment(video.src || video.currentSrc);
     const sources = video.srcObject || selected.startsWith('blob:') ? [] :
-      [...video.querySelectorAll('source[src]')].map(source => source.src);
+      [...video.querySelectorAll('source[src]')].map(source => withoutFragment(source.src));
     const isPlaying = !video.paused && video.readyState >= video.HAVE_CURRENT_DATA;
-    const current = video.srcObject ? '' : video.src || (isPlaying || !sources.length || sources.includes(selected) ? selected : '');
+    const current = !video.srcObject && (video.src || isPlaying || !sources.length || sources.includes(selected)) ? selected : '';
     const tracks = [...video.querySelectorAll('track[kind="subtitles"], track[kind="captions"]')]
-      .filter(track => track.src).map(track => ({ url: track.src, language: track.srclang }));
-    const state = { videoID: player.id, current, sources, tracks, isPending: !!player.cancel };
+      .filter(track => track.src).map(track => ({ url: withoutFragment(track.src), language: track.srclang }));
+    const state = { videoID: player.id, page: withoutFragment(location.href), current, sources, tracks, isPending: !!player.cancel };
     const snapshot = JSON.stringify(state);
     if (player.snapshot === snapshot) return;
     player.snapshot = snapshot;
@@ -172,7 +202,7 @@
       players.set(video, player);
     }
     if (isHidden && !video.muted) video.muted = true;
-    const source = video.srcObject || video.src || video.querySelector('source[src]')?.src || '';
+    const source = video.srcObject || withoutFragment(video.src || video.querySelector('source[src]')?.src || '');
     if (player.source === source) return report(video, player);
     player.source = source;
     player.cancel?.();
@@ -221,10 +251,11 @@
     if (isStopped) return;
     document.querySelectorAll('video').forEach(observeVideo);
     for (const { name, startTime, initiatorType } of performance.getEntriesByType('resource')) {
-      if (startTime < server.start || initiatorType === 'fetch' || seenResources.has(name) || lastOwnedRequest.has(name)) continue;
-      if (!/^https?:/.test(name) || !mediaPattern.test(name)) continue;
-      seenResources.add(name);
-      post('net', { url: name, isFresh: false });
+      if (startTime < server.start || initiatorType === 'fetch' || !/^https?:/.test(name)) continue;
+      const url = withoutFragment(name);
+      if (seenResources.has(url) || lastOwnedRequest.has(url) || !mediaPattern.test(url)) continue;
+      seenResources.add(url);
+      post('net', { url, isFresh: false });
     }
   };
   window.__yoinkScan = scan;

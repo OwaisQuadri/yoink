@@ -116,6 +116,112 @@ struct BrowserObservationTests {
         #expect(player["current"] as? String == "http://localhost:9/active.mp4")
     }
 
+    @Test(arguments: ["json", "text", "arrayBuffer"])
+    func fetchStaysPendingUntilTheBodyHandlerReplacesThePreview(method: String) async throws {
+        let messages = try await observe("""
+            <video preload="none" src="preview.mp4"></video>
+            <script>
+            window.__yoinkScan();
+            const result = fetch('episode');
+            result.then(async response => {
+                if (result !== original || response !== episode || response.bodyUsed) return;
+                const value = await response['\(method)']();
+                const text = value instanceof ArrayBuffer ? new TextDecoder().decode(value) : value;
+                document.querySelector('video').src = typeof text === 'string' ? JSON.parse(text).src : text.src;
+                setTimeout(() => window.webkit.messageHandlers.yoink.postMessage({ kind: 'done' }), 0);
+            });
+            </script>
+            """, beforeInjection: """
+            const episode = new Response(new ReadableStream({
+                start(controller) {
+                    setTimeout(() => {
+                        controller.enqueue(new TextEncoder().encode('{"src":"episode.mp4"}'));
+                        controller.close();
+                    }, 450);
+                }
+            }));
+            const original = Promise.resolve(episode);
+            window.fetch = () => original;
+            """, until: "done")
+
+        let settled = try #require(messages.firstIndex { $0["kind"] as? String == "pending" && $0["isPending"] as? Bool == false })
+        let player = try #require(messages[..<settled].last { $0["kind"] as? String == "player" })
+        #expect((player["current"] as? String)?.hasSuffix("/episode.mp4") == true)
+    }
+
+    @Test(arguments: ["stalled", "unused", "rejected"])
+    func onlyAnUnfinishedBodyReadKeepsFetchPending(outcome: String) async throws {
+        let messages = try await observe("""
+            <script>
+            fetch('episode').then(response => {
+                if ('\(outcome)' !== 'unused') response.json().catch(() => {});
+                setTimeout(() => window.webkit.messageHandlers.yoink.postMessage({ kind: 'done' }), 50);
+            });
+            </script>
+            """, beforeInjection: """
+            window.fetch = async () => new Response('\(outcome)' === 'rejected' ? 'invalid' : new ReadableStream());
+            """, until: "done")
+
+        let pending = messages.filter { $0["kind"] as? String == "pending" }.compactMap { $0["isPending"] as? Bool }
+        #expect(pending == (outcome == "stalled" ? [true] : [true, false]))
+    }
+
+    @Test func accessChangeDiscardsLatePlaylistTypesButStillSettlesRequests() async throws {
+        let messages = try await observe("""
+            <script>
+            const first = new XMLHttpRequest();
+            first.open('GET', 'https://example.invalid/first#one');
+            first.send();
+            first.dispatchEvent(new Event('readystatechange'));
+            const late = new XMLHttpRequest();
+            late.open('GET', 'late');
+            late.send();
+            fetch('old');
+            window.__yoinkAccessChanged();
+            first.dispatchEvent(new Event('load'));
+            late.dispatchEvent(new Event('load'));
+            const current = new XMLHttpRequest();
+            current.open('GET', 'https://example.invalid/current#two');
+            current.send();
+            current.dispatchEvent(new Event('readystatechange'));
+            current.dispatchEvent(new Event('load'));
+            setTimeout(() => window.webkit.messageHandlers.yoink.postMessage({ kind: 'done' }), 50);
+            </script>
+            """, beforeInjection: """
+            window.XMLHttpRequest = class extends EventTarget {
+                static HEADERS_RECEIVED = 2;
+                readyState = 2;
+                open() {}
+                send() {}
+                getResponseHeader() { return 'application/vnd.apple.mpegurl'; }
+            };
+            window.fetch = async () => new Response('', { headers: { 'Content-Type': 'application/dash+xml' } });
+            """, until: "done")
+
+        let kinds = messages.filter { ["hls", "dash"].contains($0["kind"] as? String ?? "") }
+        #expect(kinds.compactMap { $0["url"] as? String } == ["https://example.invalid/first", "https://example.invalid/current"])
+        #expect(messages.filter { $0["kind"] as? String == "pending" }.compactMap { $0["isPending"] as? Bool } == [true, false])
+    }
+
+    @Test func fragmentChangesCannotReviveAPlayerResource() async throws {
+        let messages = try await observe("""
+            <video preload="none" src="https://example.invalid/episode.mp4#one"></video>
+            <script>
+            window.__yoinkScan();
+            const video = document.querySelector('video');
+            video.src = 'https://example.invalid/episode.mp4#two';
+            window.__yoinkScan();
+            video.remove();
+            performance.getEntriesByType = () => [{ name: 'https://example.invalid/episode.mp4#three', startTime: 1 }];
+            window.__yoinkScan();
+            </script>
+            """)
+
+        let players = messages.filter { $0["kind"] as? String == "player" }
+        #expect(players.compactMap { $0["current"] as? String } == ["https://example.invalid/episode.mp4"])
+        #expect(!messages.contains { $0["kind"] as? String == "net" })
+    }
+
     @Test func scanFindsAnEarlierRequestThatFinishedAfterThePreviousScan() async throws {
         let messages = try await observe("""
             <script>

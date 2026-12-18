@@ -14,6 +14,7 @@ struct HLSTrack {
     var initSegment: HLSSegment?
     var segments: [HLSSegment] = []
     var fileETag: String?
+    var sampleTotal: Int?
 }
 
 enum HLS {
@@ -118,7 +119,7 @@ enum HLS {
     }
 
     static func decrypt(_ data: Data, key: Data, iv: Data) throws -> Data {
-        guard !data.isEmpty, data.count.isMultiple(of: kCCBlockSizeAES128) else { throw CorruptSegment() }
+        guard key.count == kCCKeySizeAES128, !data.isEmpty, data.count.isMultiple(of: kCCBlockSizeAES128) else { throw CorruptSegment() }
         var output = Data(count: data.count + kCCBlockSizeAES128)
         var written = 0
         let outputCapacity = output.count

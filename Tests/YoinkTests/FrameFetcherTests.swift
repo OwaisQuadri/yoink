@@ -221,6 +221,41 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         ])
     }
 
+    func testSaveRejectsConflictingHLSVersionsFromSampleMapOrSegments() async throws {
+        let (webView, source) = try await loadFrame("""
+            window.fetch = async (url, options) => {
+                if (url.endsWith('.m3u8')) return new Response(`#EXTM3U
+            #EXT-X-MAP:URI="video.mp4",BYTERANGE="4@0"
+            #EXTINF:1,
+            #EXT-X-BYTERANGE:4@4
+            video.mp4
+            #EXTINF:1,
+            #EXT-X-BYTERANGE:4@8
+            video.mp4
+            #EXT-X-ENDLIST`);
+                const [, start, end] = /^bytes=(\\d+)-(\\d+)$/.exec(options.headers.Range).map(Number);
+                const total = window.conflict === 'total' && start === 8 ? 16 : 12;
+                const headers = { 'Content-Range': `bytes ${start}-${end}/${total}` };
+                if (end === 5 && window.conflict === 'sample') headers.ETag = '"old"';
+                if (end === 3 && window.conflict === 'map') headers.ETag = '"old"';
+                if (end >= 7) headers.ETag = end === 7 && window.conflict === 'segment' ? '"old"' : '"new"';
+                return new Response(new Uint8Array(end - start + 1), { status: 206, headers });
+            };
+            """)
+        let url = source.url.deletingLastPathComponent().appendingPathComponent("video.m3u8")
+        for conflict in ["sample", "map", "segment", "total"] {
+            _ = try await webView.evaluateJavaScript("window.conflict = '\(conflict)'")
+            let media = try await Downloader.probe(FoundMedia(url: url, kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
+            defer { try? FileManager.default.removeItem(at: output) }
+            do {
+                _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+                XCTFail("Saved conflicting HLS versions: \(conflict)")
+            } catch is Downloader.InvalidRange {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        }
+    }
+
     func testSaveRejectsVersionChangeFromPrefixOrBetweenPieces() async throws {
         let (webView, source) = try await loadFrame("""
             window.fetch = async (url, options) => {
@@ -248,7 +283,7 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         }
     }
 
-    func testSaveRecoversFromTruncatedAES128SegmentButRejectsUnsupportedProtection() async throws {
+    func testSaveRecoversFromEmptyHLSDataOrCorruptAES128ButRejectsUnsupportedProtection() async throws {
         let video = try await MediaCommand.run(Downloader.ffmpegURL, [
             "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
         ])
@@ -256,14 +291,22 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
             window.fetch = async url => {
                 if (url.endsWith('.m3u8')) {
                     const method = url.endsWith('protected.m3u8') ? 'SAMPLE-AES' : 'AES-128';
-                    return new Response(`#EXTM3U
-            #EXT-X-KEY:METHOD=${method},URI="key"
+                    const key = url.endsWith('bad-key.m3u8') ? 'short-key' : 'key';
+                    if (url.includes('empty-')) return new Response(`#EXTM3U
+            ${url.endsWith('empty-map.m3u8') ? '#EXT-X-MAP:URI="empty"' : ''}
             #EXTINF:1,
-            truncated.ts
+            video.mp4
+            ${url.endsWith('empty-segment.m3u8') ? '#EXTINF:1,\\nempty' : ''}
+            #EXT-X-ENDLIST`);
+                    return new Response(`#EXTM3U
+            #EXT-X-KEY:METHOD=${method},URI="${key}"
+            #EXTINF:1,
+            ${key}.ts
             #EXT-X-ENDLIST`);
                 }
-                if (url.endsWith('key')) return new Response(new Uint8Array(16));
-                if (url.endsWith('truncated.ts')) return new Response(new Uint8Array(15));
+                if (url.endsWith('empty')) return new Response(new Uint8Array());
+                if (url.endsWith('key')) return new Response(new Uint8Array(url.endsWith('short-key') ? 15 : 16));
+                if (url.endsWith('key.ts')) return new Response(new Uint8Array(url.endsWith('short-key.ts') ? 16 : 15));
                 return new Response(Uint8Array.from(atob('\(video.base64EncodedString())'), c => c.charCodeAt(0)));
             };
             """)
@@ -279,11 +322,16 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         } catch YoinkError.downloadFailed(let reason) {
             XCTAssertEqual(reason, "This video is copy-protected")
         }
-        var damaged = try await Downloader.probe(FoundMedia(url: base.appendingPathComponent("damaged.m3u8"), kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
-        damaged.alternatives = [sibling]
-        _ = try await Downloader.save(damaged, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
-        let inventory = try await MediaInventory.read(output)
-        XCTAssertTrue(inventory.streams.contains { $0.codec_type == "video" })
+        for name in ["damaged", "bad-key", "empty-map", "empty-segment"] {
+            var damaged = try await Downloader.probe(FoundMedia(url: base.appendingPathComponent("\(name).m3u8"), kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
+            damaged.alternatives = [sibling]
+            var isRetrying = false
+            _ = try await Downloader.save(damaged, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { if $0 == 0 { isRetrying = true } })
+            XCTAssertTrue(isRetrying, "Expected a sibling after \(name)")
+            let inventory = try await MediaInventory.read(output)
+            XCTAssertTrue(inventory.streams.contains { $0.codec_type == "video" })
+            try FileManager.default.removeItem(at: output)
+        }
     }
 
     func testSavePreservesVideoWhenFourParallelRangesFinishInReverseOrder() async throws {

@@ -38,6 +38,8 @@ enum Downloader {
     private static let rangeSession: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.httpMaximumConnectionsPerHost = directRequests
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
         return URLSession(configuration: configuration)
     }()
 
@@ -75,11 +77,42 @@ enum Downloader {
         return url.host?.isEmpty == false && url.user == nil && url.password == nil
     }
 
+    private struct NativeAccessChange: Error {
+        let cookies: [HTTPCookie]
+    }
+
+    private static func sameOrigin(_ url: URL, _ other: URL) -> Bool {
+        url.scheme?.lowercased() == other.scheme?.lowercased() && url.host?.lowercased() == other.host?.lowercased() && url.port == other.port
+    }
+
+    private static func nativeHeaders(_ media: FoundMedia, for url: URL) -> [String: String] {
+        guard !media.nativeCookies.isEmpty, sameOrigin(media.url, url) else { return media.requestHeaders(for: url) }
+        var scoped = media
+        scoped.cookies += media.nativeCookies
+        return scoped.requestHeaders(for: url)
+    }
+
+    private static func checkAccess(_ response: HTTPURLResponse, for media: FoundMedia, isProbe: Bool) throws {
+        guard let header = response.value(forHTTPHeaderField: "Set-Cookie"), let url = response.url else { return }
+        let issued = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: url)
+        guard !issued.isEmpty else { throw YoinkError.noVideo }
+        var updated = media
+        updated.cookies += media.nativeCookies + issued
+        var targets = [url, media.url]
+        if (300..<400).contains(response.statusCode), let location = response.value(forHTTPHeaderField: "Location"),
+           let target = URL(string: location, relativeTo: url)?.absoluteURL { targets.append(target) }
+        guard targets.contains(where: { (updated.requestHeaders(for: $0)["Cookie"] ?? "") != (nativeHeaders(media, for: $0)["Cookie"] ?? "") }) else { return }
+        guard isProbe, sameOrigin(url, media.url), issued.allSatisfy({ $0.domain.lowercased() == url.host?.lowercased() }) else {
+            throw YoinkError.noVideo
+        }
+        throw NativeAccessChange(cookies: issued)
+    }
+
     private class RequestDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        let media: FoundMedia
+        let media: FoundMedia?
         let isProbe: Bool
 
-        init(media: FoundMedia, isProbe: Bool) {
+        init(media: FoundMedia? = nil, isProbe: Bool = false) {
             self.media = media
             self.isProbe = isProbe
         }
@@ -87,9 +120,13 @@ enum Downloader {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
             guard let target = request.url, Downloader.isNetworkURL(target) else { return nil }
             var request = request
-            let cookie = media.requestHeaders(for: target)["Cookie"]
-            if isProbe { media.probeAccess?.record(target, cookie: cookie) }
-            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            request.httpShouldHandleCookies = false
+            request.setValue(nil, forHTTPHeaderField: "Cookie")
+            guard let media else { return request }
+            do { try Downloader.checkAccess(response, for: media, isProbe: isProbe) } catch { return nil }
+            if isProbe { media.probeAccess?.record(target, cookie: media.requestHeaders(for: target)["Cookie"]) }
+            if media.cookies.isEmpty, !Downloader.sameOrigin(media.url, target) { return request }
+            request.setValue(Downloader.nativeHeaders(media, for: target)["Cookie"], forHTTPHeaderField: "Cookie")
             return request
         }
     }
@@ -107,6 +144,7 @@ enum Downloader {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
             do {
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                if let media { try Downloader.checkAccess(http, for: media, isProbe: isProbe) }
                 if http.statusCode == 416 { throw InvalidRange() }
                 guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
                 remaining = try requested.validate(
@@ -162,14 +200,17 @@ enum Downloader {
         }
 
         func validated(_ response: URLResponse) throws -> HTTPURLResponse {
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            if range == nil { try checkAccess(http, for: media, isProbe: isProbe) }
+            guard (200..<300).contains(http.statusCode) else {
                 throw YoinkError.downloadFailed("The video server refused the request")
             }
             if range == nil, http.statusCode != 200 { throw InvalidRange() }
             return http
         }
 
-        var request = URLRequest(url: url, timeoutInterval: isProbe ? 10 : 30)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: isProbe ? 10 : 30)
+        request.httpShouldHandleCookies = false
         request.setValue(Sniffer.userAgent, forHTTPHeaderField: "User-Agent")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         let requested = try range.map { try RequestedRange($0, isSample: isSample, fileSize: fileSize) }
@@ -201,6 +242,8 @@ enum Downloader {
                 recordResponse(response)
                 try Task.checkCancellation()
                 return (data, try validated(response))
+            } catch YoinkError.noVideo {
+                throw YoinkError.noVideo
             } catch let error as InvalidRange {
                 throw error
             } catch is CancellationError {
@@ -221,9 +264,10 @@ enum Downloader {
                 group.addTask {
                     var request = URLRequest(url: url, timeoutInterval: 8)
                     request.httpMethod = "HEAD"
+                    request.httpShouldHandleCookies = false
                     request.setValue(Sniffer.userAgent, forHTTPHeaderField: "User-Agent")
                     do {
-                        _ = try await URLSession.shared.data(for: request)
+                        _ = try await URLSession.shared.data(for: request, delegate: RequestDelegate())
                         return nil
                     } catch let error as URLError where error.code == .appTransportSecurityRequiresSecureConnection {
                         return nil
@@ -271,7 +315,8 @@ enum Downloader {
             }
             throw lastError
         }
-        let (data, response) = try await fetch(media, url, headers: headers, range: range, isProbe: isProbe, isSample: isSample, fileSize: fileSize)
+        let directHeaders = media.nativeCookies.isEmpty ? headers : nativeHeaders(media, for: url)
+        let (data, response) = try await fetch(media, url, headers: directHeaders, range: range, isProbe: isProbe, isSample: isSample, fileSize: fileSize)
         let target = response.url ?? url
         guard isNetworkURL(target) else { throw YoinkError.noVideo }
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
@@ -282,6 +327,18 @@ enum Downloader {
     static func probe(_ media: FoundMedia) async throws -> FoundMedia {
         var media = media
         if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
+        do {
+            return try await probeCurrentAccess(media)
+        } catch let change as NativeAccessChange {
+            try Task.checkCancellation()
+            media.nativeCookies = change.cookies
+            do { return try await probeCurrentAccess(media) }
+            catch is NativeAccessChange { throw YoinkError.noVideo }
+        }
+    }
+
+    private static func probeCurrentAccess(_ media: FoundMedia) async throws -> FoundMedia {
+        var media = media
         switch media.kind {
         case .file:
             if case .file(let layout) = try await fileSample(media, isProbe: true) {
@@ -291,11 +348,13 @@ enum Downloader {
             media.kind = .hls
             fallthrough
         case .hls:
-            let selection = try await resolveHLS(media, isProbe: true)
+            var selection = try await resolveHLS(media, isProbe: true)
             guard let first = selection.video.segments.first else { throw YoinkError.noVideo }
             let range = first.byteRange?.prefix(2) ?? 0..<2
             guard !range.isEmpty else { throw YoinkError.noVideo }
-            _ = try await get(media, first.url, range: range, isProbe: true, isSample: first.byteRange == nil)
+            let sample = try await getResponse(media, first.url, range: range, isProbe: true, isSample: first.byteRange == nil)
+            selection.video.fileETag = sample.strongETag
+            selection.video.sampleTotal = sample.total
             media.hlsSelection = selection.isFinished ? selection : nil
         case .dash:
             media.dashAccess = try await DASHAccess.verified(for: media)
@@ -365,8 +424,50 @@ enum Downloader {
         }
     }
 
+    @MainActor
     private static func probeAlternative(_ media: FoundMedia) async throws -> FoundMedia {
-        if media.fileLayout != nil || media.hlsSelection != nil { return media }
+        var request = media
+        let fetcher = media.fetcher
+        let isChecked = fetcher?.backupKind != nil || media.fileLayout != nil || media.hlsSelection != nil || media.dashAccess != nil
+        var isRefreshed = fetcher?.isRefreshed == true
+        if let fetcher {
+            let cookies = await fetcher.cookies()
+            try Task.checkCancellation()
+            if request.replaceCookies(cookies), isChecked {
+                guard !isRefreshed else { throw YoinkError.noVideo }
+                isRefreshed = true
+                request.kind = fetcher.backupKind ?? media.kind
+            } else if isChecked {
+                if fetcher.isDirectBackup { request.fetcher = nil }
+                return request
+            }
+        } else if isChecked {
+            return request
+        }
+
+        for _ in (isRefreshed ? 1 : 0)...1 {
+            try Task.checkCancellation()
+            request.probeAccess = ProbeAccess()
+            let result: Result<FoundMedia, Error>
+            do {
+                result = .success(try await probeDirectFirst(request))
+            } catch {
+                try Task.checkCancellation()
+                guard isSourceFailure(error) else { throw error }
+                result = .failure(error)
+            }
+            guard let fetcher else { return try result.get() }
+            let cookies = await fetcher.cookies()
+            try Task.checkCancellation()
+            if request.replaceCookies(cookies) { continue }
+            var checked = try result.get()
+            checked.replaceCookies(cookies)
+            return checked
+        }
+        throw YoinkError.noVideo
+    }
+
+    private static func probeDirectFirst(_ media: FoundMedia) async throws -> FoundMedia {
         var direct = media
         direct.fetcher = nil
         do {
@@ -439,7 +540,7 @@ enum Downloader {
         let staged = work.appendingPathComponent("video.mkv")
         _ = try await MediaCommand.run(ffmpegURL, remuxArguments(inputs, headers: headers, to: staged))
         let stagedInventory = try await MediaInventory.read(staged)
-        guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }) else { throw YoinkError.noVideo }
+        guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }), video.codec_name != "vp8" else { throw YoinkError.noVideo }
         guard !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
         let videoStart = video.start_time.flatMap(Double.init) ?? 0
         let formatStart = stagedInventory.format.start_time.flatMap(Double.init) ?? 0
@@ -464,7 +565,7 @@ enum Downloader {
     }
 
     struct HLSSelection {
-        let video: HLSTrack
+        var video: HLSTrack
         let audio: URL?
         let subtitles: [RemoteSubtitle]
         let selectedAudioLanguage: String?
@@ -538,9 +639,30 @@ enum Downloader {
         FileManager.default.createFile(atPath: file.path, contents: nil)
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
+        var versions: [URL: (strongETag: String?, total: Int?, end: Int)] = [:]
+        if let first = track.segments.first {
+            versions[first.url] = (track.fileETag, track.sampleTotal, 0)
+        }
+        func checkVersion(_ segment: HLSSegment, strongETag: String?, total: Int?) throws {
+            let previous = versions[segment.url]
+            if let tag = previous?.strongETag, let strongETag, tag != strongETag { throw InvalidRange() }
+            if let size = previous?.total, let total, size != total { throw InvalidRange() }
+            let end = max(previous?.end ?? 0, segment.byteRange?.upperBound ?? 0)
+            let size = total ?? previous?.total
+            if let size, end > size { throw InvalidRange() }
+            versions[segment.url] = (strongETag ?? previous?.strongETag, size, end)
+        }
+        if media.kind == .hls {
+            for segment in track.segments where segment.byteRange != nil {
+                try checkVersion(segment, strongETag: nil, total: nil)
+            }
+        }
         var initialization = Data()
         if let initSegment = track.initSegment {
-            initialization = try await get(media, initSegment.url, range: initSegment.byteRange).data
+            let result = try await getResponse(media, initSegment.url, range: initSegment.byteRange)
+            guard !result.data.isEmpty else { throw YoinkError.noVideo }
+            try checkVersion(initSegment, strongETag: result.strongETag, total: result.isPartial ? result.total : result.data.count)
+            initialization = result.data
             try handle.write(contentsOf: initialization)
         }
         var timeline = TransportTimeline.available([])
@@ -553,8 +675,7 @@ enum Downloader {
         let segments = track.segments
         let fileSize = media.kind == .file ? segments.last?.byteRange?.upperBound : nil
 
-        try await withThrowingTaskGroup(of: (Int, Data, String?).self) { group in
-            var fileETag = track.fileETag
+        try await withThrowingTaskGroup(of: (Int, Data, String?, Int?).self) { group in
             var nextStart = 0
             var nextWrite = 0
             var pending: [Int: Data] = [:]
@@ -571,7 +692,8 @@ enum Downloader {
                     if let keyURL = segment.keyURL, let key = keyTable[keyURL], let iv = segment.iv {
                         data = try HLS.decrypt(data, key: key, iv: iv)
                     }
-                    return (index, data, result.strongETag)
+                    guard !data.isEmpty else { throw YoinkError.noVideo }
+                    return (index, data, result.strongETag, result.isPartial ? result.total : result.data.count)
                 }
             }
             func refill() {
@@ -582,11 +704,11 @@ enum Downloader {
                 }
             }
             refill()
-            for try await (index, data, strongETag) in group {
+            for try await (index, data, strongETag, total) in group {
                 try Task.checkCancellation()
-                if fileSize != nil, let strongETag {
-                    if let fileETag, fileETag != strongETag { throw InvalidRange() }
-                    fileETag = strongETag
+                let segment = segments[index]
+                if versions[segment.url] != nil {
+                    try checkVersion(segment, strongETag: strongETag, total: total)
                 }
                 active -= 1
                 pending[index] = data
