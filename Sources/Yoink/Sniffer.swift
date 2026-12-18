@@ -96,6 +96,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             .filter((element) => pattern.test(element.textContent || ''))
             .filter((element) => ![...element.querySelectorAll('*')].some((child) => pattern.test(child.textContent || '')));
         if (index >= buttons.length) return false;
+        window.__yoinkNextServer?.();
         buttons[index].click();
         return true;
         """
@@ -106,7 +107,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         let page: String
         let documentID: String
         let videoID: String
-        let videoSourceIndex: Int?
+        let isCurrent: Bool
         let frame: WKFrameInfo
 
         func isSameVideo(as other: Candidate) -> Bool {
@@ -115,8 +116,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
 
         func isPreferred(over other: Candidate) -> Bool {
             if score != other.score { return score > other.score }
-            guard isSameVideo(as: other), let videoSourceIndex else { return false }
-            return videoSourceIndex > (other.videoSourceIndex ?? -1)
+            return isSameVideo(as: other) && isCurrent && !other.isCurrent
         }
 
         var score: Int {
@@ -129,14 +129,37 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         }
     }
 
+    private struct PlayerReport {
+        let documentID: String
+        let videoID: String
+        let sources: [Candidate]
+        let captions: [RemoteSubtitle]
+        let isPending: Bool
+    }
+
+    private struct Check {
+        let candidate: Candidate
+        let request: FoundMedia
+        let media: FoundMedia?
+
+        func matches(_ source: Candidate, cookies: [HTTPCookie]) -> Bool {
+            guard candidate.documentID == source.documentID, candidate.videoID == source.videoID,
+                  candidate.page == source.page, candidate.kind == source.kind, candidate.url == source.url else { return false }
+            var access = request
+            return !access.replaceCookies(cookies)
+        }
+    }
+
     let webView: WKWebView
     private var hiddenHost: NSView?
     private var pageWindow: NSWindow?
     var onPageClosed: (() -> Void)?
-    private var candidates: [Candidate] = []
+    private var players: [PlayerReport] = []
+    private var network: [Candidate] = []
+    private var playerURLs: [String: Set<URL>] = [:]
     private var scannedDocuments = Set<String>()
-    private var pendingPlayback: [String: Set<String>] = [:]
-    private var captions: [(track: RemoteSubtitle, documentID: String, videoID: String)] = []
+    private var exhaustedDocuments = Set<String>()
+    private var isPlaybackSuspended = false
     private var frameURLs: [URL] = []
     private var updates: AsyncStream<Void>.Continuation?
     private var startSite = ""
@@ -166,10 +189,9 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     }
 
     func find(_ pageURL: URL) async throws -> FoundMedia {
-        candidates = []
-        scannedDocuments = []
-        pendingPlayback = [:]
-        captions = []
+        try Task.checkCancellation()
+        setPlaybackSuspended(false)
+        clearSources()
         frameURLs = []
         startSite = Self.site(pageURL.host)
         let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -184,39 +206,34 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             timer.cancel()
             updates = nil
             webView.evaluateJavaScript("window.__yoinkStopDiscovery?.()", completionHandler: nil)
+            if !isPageVisible { setPlaybackSuspended(true) }
         }
         webView.load(URLRequest(url: pageURL))
 
-        var firstFreshCandidate = 0
         var serverIndex = 0
         var isAnyServerSeen = false
         var isOutOfServers = false
         var lastChange = Date()
         var lastClick = Date()
-        var firstSeen: Date?
         let deadline = Date().addingTimeInterval(240)
         for await _ in events {
             try Task.checkCancellation()
             guard isPageVisible || (Date() < deadline && Date().timeIntervalSince(lastChange) < 60) else { break }
-            if candidates.count > firstFreshCandidate { try await Task.sleep(for: .milliseconds(20)) }
             if !isPageVisible, try await isChallenged() { showPage() }
             try Task.checkCancellation()
             var isSwitchDue = Date().timeIntervalSince(lastChange) > 25
-            if let chosen = best(since: firstFreshCandidate) {
+            if let chosen = choices().first {
                 isAnyServerSeen = true
-                if chosen.videoID.isEmpty, chosen.kind != .hls {
-                    guard let seen = firstSeen else { firstSeen = Date(); continue }
-                    guard Date().timeIntervalSince(seen) >= 4 else { continue }
+                if let media = try await playableMedia(chosen, events: events, deadline: deadline) { return media }
+                exhaustedDocuments.insert(chosen.documentID)
+                if !choices().isEmpty {
+                    continuation.yield(())
+                    continue
                 }
-                if let media = try await playableMedia(chosen, since: firstFreshCandidate, deadline: deadline) { return media }
-                firstFreshCandidate = candidates.count
-                firstSeen = nil
-                lastChange = Date()
                 isSwitchDue = true
             }
             if !isOutOfServers, isSwitchDue {
                 serverIndex += 1
-                firstFreshCandidate = candidates.count
                 let isClicked = try await webView.callAsyncJavaScript(Self.clickServer, arguments: ["index": serverIndex], contentWorld: .page) as? Bool ?? false
                 log.info("server \(serverIndex) clicked: \(isClicked)")
                 if isClicked {
@@ -232,7 +249,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             }
         }
         try Task.checkCancellation()
-        let tested = (candidates.map(\.url) + frameURLs).filter { Self.site($0.host) != startSite && !Self.isAd($0) }
+        let tested = (network.map(\.url) + playerURLs.values.flatMap { $0 } + frameURLs).filter { Self.site($0.host) != startSite && !Self.isAd($0) }
         let host = await Downloader.firstUnreachableHost(tested)
         try Task.checkCancellation()
         if let host { throw YoinkError.unreachable(host: host) }
@@ -275,6 +292,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         webView.autoresizingMask = [.width, .height]
         content.addSubview(webView)
         window.makeKeyAndOrderFront(nil)
+        setPlaybackSuspended(false)
+        webView.evaluateJavaScript("window.__yoinkShowPage?.()", completionHandler: nil)
     }
 
     func hidePage() {
@@ -283,6 +302,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     }
 
     func windowWillClose(_ notification: Notification) {
+        if updates == nil { setPlaybackSuspended(true) }
         returnToHiddenHost()
         onPageClosed?()
     }
@@ -300,90 +320,83 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
 
     func reset() {
         hidePage()
-        candidates = []
-        scannedDocuments = []
-        pendingPlayback = [:]
-        captions = []
+        clearSources()
         frameURLs = []
         webView.load(URLRequest(url: URL(string: "about:blank")!))
     }
 
-    private func playableMedia(_ first: Candidate, since start: Int, deadline: Date) async throws -> FoundMedia? {
+    private func setPlaybackSuspended(_ isSuspended: Bool) {
+        guard isPlaybackSuspended != isSuspended else { return }
+        isPlaybackSuspended = isSuspended
+        webView.setAllMediaPlaybackSuspended(isSuspended, completionHandler: nil)
+    }
+
+    private func playableMedia(_ first: Candidate, events: AsyncStream<Void>, deadline: Date) async throws -> FoundMedia? {
         let started = ContinuousClock.now
-        let settle = started + .milliseconds(250)
-        let scanDeadline = started + .seconds(1)
-        let playbackDeadline = started + .seconds(5)
         let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
-        var chosen = first
-        var tried = Set<URL>()
-        var validated: (owner: Candidate, media: FoundMedia)?
-        var displaced: [URL: FoundMedia] = [:]
-        repeat {
-            tried.insert(chosen.url)
-            let beforeProbe = candidates.count
-            var request = makeMedia(chosen, cookies: await cookieStore.allCookies())
-            var media = try await probe(chosen, request: request)
-            if ContinuousClock.now < settle { try await Task.sleep(until: settle, clock: .continuous) }
-            while !scannedDocuments.contains(chosen.documentID), ContinuousClock.now < scanDeadline {
-                try await Task.sleep(until: min(ContinuousClock.now + .milliseconds(20), scanDeadline), clock: .continuous)
-            }
-            if chosen.videoID.isEmpty, let owner = candidates.dropFirst(start).first(where: {
-                $0.documentID == chosen.documentID && $0.url == chosen.url && !$0.videoID.isEmpty
-            }) { chosen = owner }
-            while pendingPlayback[chosen.documentID]?.contains(chosen.videoID) == true, ContinuousClock.now < playbackDeadline {
-                try await Task.sleep(until: min(ContinuousClock.now + .milliseconds(20), playbackDeadline), clock: .continuous)
-            }
+        var iterator = events.makeAsyncIterator()
+        var owner = first.videoID
+        var checks: [URL: Check] = [:]
+        var isFinalScan = false
+        while isPageVisible || Date() < deadline {
             try Task.checkCancellation()
-            if media == nil, Date() < deadline {
-                let isAuthorizationChanged = request.replaceCookies(await cookieStore.allCookies())
-                try Task.checkCancellation()
-                if isAuthorizationChanged {
-                    media = try await probe(chosen, request: request)
+            let cookies = await cookieStore.allCookies()
+            try Task.checkCancellation()
+            if !owner.isEmpty, !players.contains(where: { $0.documentID == first.documentID && $0.videoID == owner }) {
+                owner = ""
+            }
+            let ranked = choices(documentID: first.documentID, videoID: owner)
+            let eligible = ranked.filter { source in
+                guard let check = checks[source.url] else { return true }
+                if check.matches(source, cookies: cookies) { return check.media != nil }
+                checks[source.url] = nil
+                return true
+            }
+            let chosen = eligible.first
+            if let chosen, !chosen.videoID.isEmpty { owner = chosen.videoID }
+            if let chosen, checks[chosen.url] == nil {
+                let request = makeMedia(chosen, cookies: cookies)
+                let media = try await probe(chosen, request: request)
+                checks[chosen.url] = Check(candidate: chosen, request: request, media: media)
+                isFinalScan = false
+                continue
+            }
+            let isPending = players.contains { player in
+                player.documentID == first.documentID && player.isPending &&
+                    (chosen?.videoID.isEmpty != false || player.videoID == owner)
+            }
+            let elapsed = started.duration(to: ContinuousClock.now)
+            let isWaitingForScan = !scannedDocuments.contains(first.documentID) && elapsed < .seconds(1)
+            let isNetworkFile = chosen?.videoID.isEmpty == true && chosen?.kind != .hls
+            if isWaitingForScan || (isPending && elapsed < .seconds(5)) || (isNetworkFile && elapsed < .seconds(4)) {
+                _ = await iterator.next()
+                isFinalScan = false
+                continue
+            }
+            if !isFinalScan {
+                _ = try? await webView.callAsyncJavaScript("window.__yoinkScan?.()", arguments: [:], in: first.frame, contentWorld: .page)
+                isFinalScan = true
+                continue
+            }
+            guard let chosen, var media = checks[chosen.url]?.media else { return nil }
+            media.replaceCookies(cookies)
+            guard let player = players.first(where: { $0.documentID == chosen.documentID && $0.videoID == chosen.videoID }) else { return media }
+            media.subtitles = player.captions
+            for sibling in eligible.dropFirst() where chosen.isSameVideo(as: sibling) {
+                var backup: FoundMedia
+                if let previous = checks[sibling.url]?.media {
+                    backup = previous
+                    backup.replaceCookies(cookies)
+                } else {
+                    backup = makeMedia(sibling, cookies: cookies)
+                    if sibling.kind != .dash { backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame) }
                 }
+                backup.subtitles = player.captions
+                media.alternatives.append(backup)
             }
-            if let media {
-                if let validated, chosen.isSameVideo(as: validated.owner) { displaced[validated.owner.url] = validated.media }
-                validated = (chosen, media)
-            }
-            let next: Candidate?
-            if !chosen.videoID.isEmpty {
-                next = best(since: start) { candidate in
-                    chosen.isSameVideo(as: candidate) && (candidate.url == validated?.owner.url || !tried.contains(candidate.url))
-                }
-            } else if validated == nil {
-                next = best(since: start, excluding: tried) {
-                    $0.documentID == chosen.documentID && (!$0.videoID.isEmpty || $0.kind != .file)
-                }
-            } else {
-                next = best(since: beforeProbe, excluding: tried) { $0.documentID == chosen.documentID }
-            }
-            guard let next, next.url != validated?.owner.url else { break }
-            if let validated, !next.isPreferred(over: validated.owner) { break }
-            chosen = next
-        } while Date() < deadline
-        guard var validated else { return nil }
-        let cookies = await cookieStore.allCookies()
-        try Task.checkCancellation()
-        validated.media.replaceCookies(cookies)
-        let owner = validated.owner
-        validated.media.subtitles = captions.filter {
-            !owner.videoID.isEmpty && $0.documentID == owner.documentID && $0.videoID == owner.videoID
-        }.map(\.track)
-        tried.subtract(displaced.keys)
-        let alternatives = candidates.dropFirst(start).filter { owner.isSameVideo(as: $0) }
-        for candidate in alternatives.sorted(by: { $0.isPreferred(over: $1) }) where tried.insert(candidate.url).inserted {
-            var alternative: FoundMedia
-            if let previous = displaced[candidate.url] {
-                alternative = previous
-                alternative.replaceCookies(cookies)
-            } else {
-                alternative = makeMedia(candidate, cookies: cookies)
-                alternative.fetcher = FrameFetcher(webView: webView, frame: candidate.frame)
-            }
-            alternative.subtitles = validated.media.subtitles
-            validated.media.alternatives.append(alternative)
+            return media
         }
-        return validated.media
+        return nil
     }
 
     private func makeMedia(_ chosen: Candidate, cookies: [HTTPCookie]) -> FoundMedia {
@@ -412,13 +425,23 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         }
     }
 
-    private func best(since start: Int, excluding tried: Set<URL> = [], matching: (Candidate) -> Bool = { _ in true }) -> Candidate? {
-        var best: Candidate?
-        for candidate in candidates.dropFirst(start) where !tried.contains(candidate.url) && matching(candidate) {
-            if let best, !candidate.isPreferred(over: best) { continue }
-            best = candidate
+    private func clearSources() {
+        players.removeAll()
+        network.removeAll()
+        playerURLs.removeAll()
+        exhaustedDocuments.removeAll()
+        scannedDocuments.removeAll()
+    }
+
+    private func choices(documentID: String? = nil, videoID: String = "") -> [Candidate] {
+        func isEligible(_ id: String) -> Bool {
+            !exhaustedDocuments.contains(id) && (documentID == nil || documentID == id)
         }
-        return best
+        let owned = players.filter { isEligible($0.documentID) && (videoID.isEmpty || $0.videoID == videoID) }.flatMap(\.sources)
+        let independent = network.filter {
+            isEligible($0.documentID) && playerURLs[$0.documentID]?.contains($0.url) != true && (videoID.isEmpty || $0.kind != .file)
+        }
+        return (owned + independent).sorted { $0.isPreferred(over: $1) }
     }
 
     private static func isAd(_ url: URL) -> Bool {
@@ -427,36 +450,71 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any],
-              let documentID = body["documentID"] as? String else { return }
-        let observation = body["kind"] as? String
+        guard let updates, let body = message.body as? [String: Any], let observation = body["kind"] as? String,
+              let documentID = body["documentID"] as? String, let page = body["page"] as? String else { return }
         let videoID = body["videoID"] as? String ?? ""
-        if observation == "scanned" {
+        func candidate(_ text: String, isCurrent: Bool) -> Candidate? {
+            guard let url = URL(string: text), url.scheme == "http" || url.scheme == "https", !Self.isAd(url) else { return nil }
+            let kind: FoundMedia.Kind
+            let address = text.lowercased()
+            if observation == "hls" || address.contains("m3u8") { kind = .hls }
+            else if observation == "dash" || address.contains(".mpd") { kind = .dash }
+            else { kind = .file }
+            return Candidate(url: url, kind: kind, page: page, documentID: documentID, videoID: videoID, isCurrent: isCurrent, frame: message.frameInfo)
+        }
+        switch observation {
+        case "document":
+            if message.frameInfo.isMainFrame { clearSources() }
+            if isPageVisible {
+                webView.evaluateJavaScript("window.__yoinkShowPage?.()", in: message.frameInfo, in: .page, completionHandler: nil)
+            }
+            return
+        case "gone":
+            players.removeAll { $0.documentID == documentID }
+            network.removeAll { $0.documentID == documentID }
+            playerURLs[documentID] = nil
+            scannedDocuments.remove(documentID)
+        case "server":
+            guard message.frameInfo.isMainFrame else { return }
+            clearSources()
             scannedDocuments.insert(documentID)
-            return
+        case "scanned":
+            scannedDocuments.insert(documentID)
+        case "removed":
+            players.removeAll { $0.documentID == documentID && $0.videoID == videoID }
+        case "player":
+            guard !videoID.isEmpty, let current = body["current"] as? String, let declared = body["sources"] as? [String],
+                  let tracks = body["tracks"] as? [[String: String]], let isPending = body["isPending"] as? Bool else { return }
+            var seen = Set<URL>()
+            let sources = ([current] + declared).compactMap { text -> Candidate? in
+                guard let source = candidate(text, isCurrent: text == current), seen.insert(source.url).inserted else { return nil }
+                return source
+            }
+            playerURLs[documentID, default: []].formUnion(seen)
+            var captions: [RemoteSubtitle] = []
+            for track in tracks {
+                guard let text = track["url"], let url = URL(string: text), url.scheme == "http" || url.scheme == "https",
+                      !captions.contains(where: { $0.url == url }) else { continue }
+                captions.append(RemoteSubtitle(url: url, language: SubtitleLanguage.canonical(track["language"])))
+            }
+            let player = PlayerReport(documentID: documentID, videoID: videoID, sources: sources, captions: captions, isPending: isPending)
+            if let index = players.firstIndex(where: { $0.documentID == documentID && $0.videoID == videoID }) {
+                players[index] = player
+            } else {
+                players.append(player)
+            }
+        case "net", "hls", "dash":
+            guard let text = body["url"] as? String, let source = candidate(text, isCurrent: false) else { return }
+            if let index = network.firstIndex(where: { $0.documentID == documentID && $0.url == source.url }) {
+                guard source.isPreferred(over: network[index]) else { return }
+                network[index] = source
+            } else {
+                network.append(source)
+            }
+        default: return
         }
-        if observation == "playback", !videoID.isEmpty, let isPending = body["isPending"] as? Bool {
-            if isPending { pendingPlayback[documentID, default: []].insert(videoID) }
-            else { pendingPlayback[documentID]?.remove(videoID) }
-            return
-        }
-        guard let text = body["url"] as? String, let url = URL(string: text), url.scheme?.hasPrefix("http") == true else { return }
-        if observation == "subtitle" {
-            guard !videoID.isEmpty else { return }
-            let track = RemoteSubtitle(url: url, language: SubtitleLanguage.canonical(body["language"] as? String))
-            if !captions.contains(where: { $0.track.url == url && $0.documentID == documentID && $0.videoID == videoID }) { captions.append((track, documentID, videoID)) }
-            return
-        }
-        guard !Self.isAd(url) else { return }
-        let kind: FoundMedia.Kind
-        let address = text.lowercased()
-        if observation == "hls" || address.contains("m3u8") { kind = .hls }
-        else if observation == "dash" || address.contains(".mpd") { kind = .dash }
-        else { kind = .file }
-        log.info("candidate \(text, privacy: .public)")
-        let videoSourceIndex = observation == "video" ? candidates.count : nil
-        candidates.append(Candidate(url: url, kind: kind, page: body["page"] as? String ?? "", documentID: documentID, videoID: videoID, videoSourceIndex: videoSourceIndex, frame: message.frameInfo))
-        if !videoID.isEmpty || kind == .hls { updates?.yield(()) }
+        exhaustedDocuments.remove(documentID)
+        updates.yield(())
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

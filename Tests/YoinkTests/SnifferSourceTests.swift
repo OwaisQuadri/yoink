@@ -76,6 +76,55 @@ struct SnifferSourceTests {
         #expect(media.subtitles.map(\.url.lastPathComponent) == ["main.vtt"])
     }
 
+    @Test(arguments: [false, true])
+    func unownedPlaylistReplacesThePreviewWhenThePlayerSwitchesToABlob(isPreviewPlayable: Bool) async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none" src="preview.mp4"><track kind="captions" src="preview.vtt" srclang="en"></video>
+            <script>
+            window.fetch = async url => {
+                if (url.endsWith('preview.mp4')) {
+                    document.querySelector('video').src = URL.createObjectURL(new Blob());
+                    new XMLHttpRequest().open('GET', 'http://localhost:9/episode.m3u8');
+                    if (!\(isPreviewPlayable)) return new Response(null, { status: 403 });
+                }
+                if (url.endsWith('episode.m3u8')) return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+                return new Response(new Uint8Array(16));
+            };
+            </script>
+            """, using: sniffer)
+
+        #expect(media.url.lastPathComponent == "episode.m3u8")
+        #expect(media.subtitles.isEmpty)
+        #expect(media.alternatives.isEmpty)
+    }
+
+    @Test func initiallyUnownedPlaylistGetsCaptionsWhenPlaybackAssignsItToTheEmptyPlayer() async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none"></video>
+            <script>
+            document.querySelector('video').play = async function () {
+                if (this.src) return;
+                new XMLHttpRequest().open('GET', 'http://localhost:9/episode.m3u8');
+                await new Promise(resolve => setTimeout(resolve, 450));
+                this.src = 'episode.m3u8';
+                this.insertAdjacentHTML('beforeend', '<track kind="captions" src="episode.vtt" srclang="es">');
+            };
+            window.fetch = async url => {
+                if (url.endsWith('episode.m3u8')) return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+                return new Response(new Uint8Array(16));
+            };
+            </script>
+            """, using: sniffer)
+
+        #expect(media.url.lastPathComponent == "episode.m3u8")
+        #expect(media.subtitles.map(\.url.lastPathComponent) == ["episode.vtt"])
+        #expect(media.subtitles.map(\.language) == ["es"])
+    }
+
     @Test func earlyPlaylistProbeWaitsForTheFirstVideoScanToCollectCaptions() async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
@@ -166,12 +215,16 @@ struct SnifferSourceTests {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
         let media = try await find(in: """
-            <video preload="none" src="preview.mp4"></video>
+            <video preload="none" src="preview.mp4"><track kind="captions" src="preview.vtt" srclang="en"></video>
             <script>
             window.requests = [];
             window.fetch = async url => {
                 window.requests.push(new URL(url).pathname);
-                if (url.endsWith('preview.mp4')) document.querySelector('video').src = 'main.mp4';
+                if (url.endsWith('preview.mp4')) {
+                    const video = document.querySelector('video');
+                    video.src = 'main.mp4';
+                    video.innerHTML = '<track kind="captions" src="main.vtt" srclang="en">';
+                }
                 return new Response(new Uint8Array(16));
             };
             </script>
@@ -180,10 +233,12 @@ struct SnifferSourceTests {
         let requests = try await sniffer.webView.evaluateJavaScript("window.requests")
         #expect(requests as? [String] == ["/preview.mp4", "/main.mp4"])
         #expect(media.url.lastPathComponent == "main.mp4")
+        #expect(media.subtitles.map(\.url.lastPathComponent) == ["main.vtt"])
+        #expect(media.alternatives.isEmpty)
     }
 
     @Test(arguments: [false, true])
-    func failedHLSPayloadPrefersBackupHLSOverTheValidatedPreview(isBackupAvailable: Bool) async throws {
+    func failedHLSPayloadPrefersBackupHLSOverTheDeclaredSibling(isBackupAvailable: Bool) async throws {
         let video = try await videoFixture()
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
@@ -196,6 +251,7 @@ struct SnifferSourceTests {
                     if (!options.headers.Range) window.savedPayload = 'working.mkv';
                     const player = document.querySelector('video');
                     player.src = 'main.m3u8';
+                    player.insertAdjacentHTML('beforeend', '<source src="working.mkv">');
                     if (\(isBackupAvailable)) player.insertAdjacentHTML('beforeend', '<source src="backup.m3u8">');
                     return new Response(video);
                 }
@@ -254,6 +310,33 @@ struct SnifferSourceTests {
         #expect(track.segments.first?.byteRange == 0..<131_072)
     }
 
+    @Test func playbackCookieSwitchesFromTheDirectPreviewToTheBrowserOnlyEpisodeAtTheSameURL() async throws {
+        let episode = try await videoFixture()
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        try #require(URLProtocol.registerClass(DirectPreviewProtocol.self))
+        defer {
+            URLProtocol.unregisterClass(DirectPreviewProtocol.self)
+            DirectPreviewProtocol.lock.withLock { DirectPreviewProtocol.statuses = [] }
+        }
+        let path = "/\(UUID().uuidString)"
+        let source = "\(path)/direct-preview.mkv"
+        let media = try await discoverAfterCookie(sniffer, path: path, source: source, response: """
+            if (!window.isAuthorized || new URL(url).pathname !== '\(source)') return new Response(null, { status: 403 });
+            return new Response(Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0)));
+            """, isDirectPreviewServed: {
+                DirectPreviewProtocol.lock.withLock { DirectPreviewProtocol.statuses.contains(200) }
+            })
+        let statuses = DirectPreviewProtocol.lock.withLock { DirectPreviewProtocol.statuses }
+        #expect(statuses.contains(403))
+        #expect(media.url.path == source)
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-access-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+        let inventory = try await MediaInventory.read(output)
+        #expect(inventory.streams.contains { $0.codec_type == "video" })
+    }
+
     @Test func failedHLSProbeRetriesWhenOnlyTheSegmentGetsThePlaybackCookie() async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
@@ -270,7 +353,7 @@ struct SnifferSourceTests {
         #expect(media.requestHeaders(for: segment)["Cookie"]?.contains("access=granted") == true)
     }
 
-    private func discoverAfterCookie(_ sniffer: Sniffer, path: String, source: String, response: String) async throws -> FoundMedia {
+    private func discoverAfterCookie(_ sniffer: Sniffer, path: String, source: String, response: String, isDirectPreviewServed: () -> Bool = { false }) async throws -> FoundMedia {
         let store = sniffer.webView.configuration.websiteDataStore.httpCookieStore
         let cookie = try #require(HTTPCookie(properties: [.domain: "localhost", .path: path, .name: "access", .value: "granted"]))
         defer { store.delete(cookie, completionHandler: nil) }
@@ -288,7 +371,7 @@ struct SnifferSourceTests {
         }
         defer { discovery.cancel() }
         let deadline = ContinuousClock.now + .seconds(5)
-        while (try? await sniffer.webView.evaluateJavaScript("window.probes === 1 && typeof window.resumePlayback === 'function'")) as? Bool != true {
+        while (try? await sniffer.webView.evaluateJavaScript("(window.probes === 1 || \(isDirectPreviewServed())) && typeof window.resumePlayback === 'function'")) as? Bool != true {
             try #require(ContinuousClock.now < deadline)
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -330,6 +413,33 @@ struct SnifferSourceTests {
         #expect(media.headers["Cookie"]?.contains("access=granted") != true)
         #expect(media.requestHeaders(for: caption.url)["Cookie"]?.contains("access=granted") == true)
         #expect(sibling.headers["Cookie"]?.contains("access=granted") == true)
+    }
+
+    @Test func alreadyPlayingVideoIsMutedDuringDiscoveryAndPausedWithoutLosingBrowserAccess() async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        let media = try await find(in: """
+            <video preload="none" src="episode.mp4"></video>
+            <script>
+            const video = document.querySelector('video');
+            Object.defineProperties(video, {
+                paused: { value: false, writable: true },
+                readyState: { value: video.HAVE_ENOUGH_DATA }
+            });
+            video.pause = () => { video.paused = true; };
+            window.fetch = async () => {
+                window.isMutedDuringDiscovery ??= video.muted;
+                return new Response('browser-only episode');
+            };
+            </script>
+            """, using: sniffer)
+
+        let isMuted = try await sniffer.webView.evaluateJavaScript("window.isMutedDuringDiscovery")
+        let isPaused = try await sniffer.webView.evaluateJavaScript("document.querySelector('video').paused")
+        #expect(isMuted as? Bool == true)
+        #expect(isPaused as? Bool == true)
+        let episode = try await Downloader.get(media, media.url)
+        #expect(episode.data == Data("browser-only episode".utf8))
     }
 
     @Test func nativePreloadNonePlaybackRevealsTheSourceOnPlaying() async throws {
@@ -574,4 +684,29 @@ struct SnifferSourceTests {
         defer { timeout.cancel() }
         return try await discovery.value
     }
+}
+
+private final class DirectPreviewProtocol: URLProtocol {
+    static let lock = NSLock()
+    static var statuses: [Int] = []
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "localhost" && request.url?.lastPathComponent == "direct-preview.mkv"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let isSignedIn = request.value(forHTTPHeaderField: "Cookie")?.contains("access=granted") == true
+        guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: isSignedIn ? 403 : 200, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !isSignedIn { client?.urlProtocol(self, didLoad: Data(repeating: 0x42, count: 16)) }
+        client?.urlProtocolDidFinishLoading(self)
+        Self.lock.withLock { Self.statuses.append(response.statusCode) }
+    }
+
+    override func stopLoading() {}
 }

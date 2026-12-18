@@ -35,7 +35,7 @@ Generation runs one job at a time in five-minute audio chunks. Downloading other
 
 ## How it works
 
-Yoink loads the page in a hidden web view inside the app. A script in every frame records the video requests that the player makes, and it starts playback with the sound muted. Yoink ignores ad videos and selects the HLS (HTTP Live Streaming) playlist, the DASH (Dynamic Adaptive Streaming over HTTP) manifest, or the direct file. It then gives that address, with the page's referrer and cookies, to the bundled `ffmpeg`. `ffmpeg` copies the highest quality stream into one MP4 file without re-encoding.
+Yoink loads the page in a hidden web view and mutes playback while it finds the video. If a direct file is large enough and the server supports byte ranges, Yoink can download up to 16 ranges at once. Parallel requests may not save time if they share a speed limit. Without range support, Yoink downloads the whole file in one request. Yoink writes file ranges in order and does the same for segments it downloads from HLS (HTTP Live Streaming) playlists. The bundled `ffmpeg` handles DASH (Dynamic Adaptive Streaming over HTTP) streams and packages the audio and video into one MP4 file without re-encoding them.
 
 All work runs on the Mac. Yoink has no server.
 

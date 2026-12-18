@@ -2,29 +2,37 @@
   if (window.__yoink) return;
   window.__yoink = true;
   const mediaPattern = /\.(m3u8|mpd|mp4|webm|m4v|mov)(\?|#|$)|\/m3u8\?/i;
-  const seen = new Set();
   const documentID = `${Date.now()}-${Math.random()}`;
-  const videoIDs = new WeakMap();
-  const lastVideoSource = new WeakMap();
-  const attemptedSource = new WeakMap();
-  const pendingPlayback = new Map();
+  const seen = new Set();
+  const players = new Map();
   let nextVideoID = 0;
-  const send = (raw, kind, language, videoID) => {
+  let isStopped = false;
+  let isHidden = true;
+  let resourceIndex = 0;
+  let serverStart = 0;
+  const post = (kind, fields = {}) => {
+    if (!isStopped) window.webkit.messageHandlers.yoink.postMessage({ kind, documentID, page: location.href, ...fields });
+  };
+  post('document');
+  window.addEventListener('pagehide', () => post('gone'));
+  const send = (raw, kind) => {
+    if (isStopped) return;
     let url;
-    try { url = new URL(String(raw), location.href).href; } catch { return; }
-    const key = `${kind}:${videoID || ''}:${url}`;
+    try { url = new URL(String(raw), document.baseURI).href; } catch { return; }
+    const key = `${kind}:${url}`;
     if (!/^https?:/.test(url) || seen.has(key)) return;
-    if (kind !== 'video') seen.add(key);
-    if (kind === 'video' || kind === 'source') seen.add(`net::${url}`);
-    window.webkit.messageHandlers.yoink.postMessage({ url, kind, documentID, videoID: videoID || '', language: language || '', page: location.href, title: document.title });
+    seen.add(key);
+    post(kind, { url });
   };
   const check = (raw) => { if (raw && mediaPattern.test(String(raw))) send(raw, 'net'); };
 
   const originalFetch = window.fetch;
   window.fetch = function (input, ...rest) {
     const url = input instanceof Request ? input.url : input;
+    const attempt = serverStart;
     check(url);
     return originalFetch.call(this, input, ...rest).then((response) => {
+      if (attempt !== serverStart) return response;
       const type = response.headers.get('content-type') || '';
       if (/mpegurl/i.test(type)) send(url, 'hls');
       if (/dash\+xml/i.test(type)) send(url, 'dash');
@@ -34,12 +42,14 @@
 
   const originalOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    const attempt = serverStart;
     check(url);
     this.addEventListener('load', () => {
+      if (attempt !== serverStart) return;
       try {
         if ((this.responseType === '' || this.responseType === 'text') && this.responseText.startsWith('#EXTM3U')) send(url, 'hls');
       } catch {}
-    });
+    }, { once: true });
     return originalOpen.call(this, method, url, ...rest);
   };
 
@@ -47,77 +57,70 @@
     '.jw-icon-display', '.vjs-big-play-button', '.plyr__control--overlaid', '.bmpui-ui-hugeplaybacktogglebutton',
     '[aria-label="Play" i]', '[aria-label="Play Video" i]', 'button.play', '.play-button', '#play', '.btn-play',
   ];
-  const readinessEvents = ['loadstart', 'loadedmetadata', 'canplay'];
+  const readinessEvents = ['loadstart', 'loadedmetadata', 'canplay', 'play', 'playing', 'volumechange', 'emptied'];
   let attempts = 0;
-  let isStopped = false;
-  const reportSources = (video, videoID) => {
-    for (const track of video.querySelectorAll('track[kind="subtitles"], track[kind="captions"]')) {
-      if (track.src) send(track.src, 'subtitle', track.srclang, videoID);
-    }
-    const src = video.src || video.currentSrc;
-    if (lastVideoSource.get(video) !== src) {
-      lastVideoSource.set(video, src);
-      if (src) send(src, 'video', '', videoID);
-    }
-    for (const source of video.querySelectorAll('source[src]')) {
-      if (source.src) send(source.src, 'source', '', videoID);
-    }
+  const report = (video, player) => {
+    const sources = [...video.querySelectorAll('source[src]')].map(source => source.src);
+    const current = video.srcObject ? '' : video.src || (sources.includes(video.currentSrc) ? video.currentSrc : '');
+    const tracks = [...video.querySelectorAll('track[kind="subtitles"], track[kind="captions"]')]
+      .filter(track => track.src).map(track => ({ url: track.src, language: track.srclang }));
+    const state = { videoID: player.id, current, sources, tracks, isPending: !!player.cancel };
+    const snapshot = JSON.stringify(state);
+    if (player.snapshot === snapshot) return;
+    player.snapshot = snapshot;
+    post('player', state);
   };
   const observeVideo = (video) => {
-    if (isStopped || !video.isConnected) return;
-    if (!videoIDs.has(video)) videoIDs.set(video, String(++nextVideoID));
-    const videoID = videoIDs.get(video);
-    const source = video.srcObject || video.src || video.querySelector('source[src]')?.src || video.currentSrc || '';
-    if (attemptedSource.get(video) === source) return reportSources(video, videoID);
-    attemptedSource.set(video, source);
-    pendingPlayback.get(video)?.cancel();
-    const isPaused = video.paused;
-    const isMuted = video.muted;
-    const reportPlayback = (isPending) => window.webkit.messageHandlers.yoink.postMessage({ kind: 'playback', documentID, videoID, isPending });
-    const cancel = () => {
-      clearTimeout(timeout);
-      video.removeEventListener('playing', onPlaying);
-      video.removeEventListener('error', stop);
-      pendingPlayback.delete(video);
-      if (isPaused) {
-        if (!video.paused) video.pause();
-        video.muted = isMuted;
+    if (isStopped) return;
+    let player = players.get(video);
+    if (!video.isConnected) {
+      if (player) {
+        player.cancel?.();
+        if (isHidden) video.pause();
+        players.delete(video);
+        post('removed', { videoID: player.id });
       }
+      return;
+    }
+    if (!player) {
+      player = { id: String(++nextVideoID), isMuted: video.muted };
+      players.set(video, player);
+    }
+    if (isHidden && !video.muted) video.muted = true;
+    const source = video.srcObject || video.src || video.querySelector('source[src]')?.src || '';
+    if (player.source === source) return report(video, player);
+    player.source = source;
+    player.cancel?.();
+    const cancel = () => {
+      video.removeEventListener('playing', settle);
+      video.removeEventListener('error', settle);
+      player.cancel = null;
     };
-    const stop = () => {
-      if (pendingPlayback.get(video)?.stop !== stop) return;
+    const settle = () => {
+      if (player.cancel !== cancel) return;
       cancel();
-      if (!isStopped) reportSources(video, videoID);
-      reportPlayback(false);
+      if (!isStopped && video.isConnected) report(video, player);
     };
-    const onPlaying = () => {
-      if (pendingPlayback.get(video)?.stop !== stop) return;
-      clearTimeout(timeout);
-      timeout = setTimeout(stop, 0);
-    };
-    const isPlaying = !isPaused && video.readyState >= video.HAVE_FUTURE_DATA;
-    let timeout = setTimeout(stop, isPlaying ? 250 : 5000);
-    pendingPlayback.set(video, { stop, cancel });
-    video.addEventListener('playing', onPlaying, { once: true });
-    video.addEventListener('error', stop, { once: true });
-    reportPlayback(true);
-    reportSources(video, videoID);
-    if (isPaused) {
-      video.muted = true;
+    player.cancel = cancel;
+    video.addEventListener('playing', settle, { once: true });
+    video.addEventListener('error', settle, { once: true });
+    if ((!video.paused && video.readyState >= video.HAVE_FUTURE_DATA) || (!isHidden && video.paused)) settle();
+    if (video.paused && isHidden) {
       if (video.preload !== 'none') video.preload = 'none';
       try {
         const playback = video.play();
-        if (playback) playback.then(onPlaying, stop);
-        else if (video.paused) stop();
-      } catch { stop(); }
+        if (playback) playback.then(settle, settle);
+        else if (video.paused) settle();
+      } catch { settle(); }
     }
+    report(video, player);
   };
   const changes = new MutationObserver((records) => {
     const videos = new Set();
     for (const record of records) {
       const owner = record.target.closest?.('video');
       if (owner) videos.add(owner);
-      for (const node of record.addedNodes) {
+      for (const node of [...record.addedNodes, ...record.removedNodes]) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
         if (node.matches('video')) videos.add(node);
         for (const video of node.querySelectorAll('video')) videos.add(video);
@@ -128,16 +131,25 @@
   const onReady = (event) => {
     if (event.target.matches?.('video')) observeVideo(event.target);
   };
+  const scan = () => {
+    if (isStopped) return;
+    document.querySelectorAll('video').forEach(observeVideo);
+    const resources = performance.getEntriesByType('resource');
+    for (const entry of resources.slice(resourceIndex)) {
+      if (entry.startTime >= serverStart) check(entry.name);
+    }
+    resourceIndex = resources.length;
+  };
+  window.__yoinkScan = scan;
   const observe = () => {
     if (isStopped) return;
     if (!attempts) {
-      changes.observe(document, { childList: true, subtree: true, attributeFilter: ['src'] });
+      changes.observe(document, { childList: true, subtree: true, attributeFilter: ['src', 'kind', 'srclang'] });
       for (const event of readinessEvents) document.addEventListener(event, onReady, true);
     }
-    document.querySelectorAll('video').forEach(observeVideo);
-    for (const entry of performance.getEntriesByType('resource')) check(entry.name);
-    if (!attempts) window.webkit.messageHandlers.yoink.postMessage({ kind: 'scanned', documentID });
-    if (attempts++ % 3 !== 0 || attempts > 30) return;
+    scan();
+    if (!attempts) post('scanned');
+    if (attempts++ % 3 !== 0 || attempts > 30 || !isHidden) return;
     for (const selector of playSelectors) document.querySelector(selector)?.click();
     for (const element of document.querySelectorAll('button, a, div[role="button"]')) {
       if (/^\s*(play|watch now)\s*$/i.test(element.textContent || '')) { element.click(); break; }
@@ -145,16 +157,36 @@
   };
   document.addEventListener('DOMContentLoaded', () => setTimeout(observe, 0), { once: true });
   const polling = setInterval(observe, 1000);
+  const broadcast = (command) => {
+    for (let i = 0; i < window.frames.length; i++) window.frames[i].postMessage(command, '*');
+  };
+  window.__yoinkNextServer = () => {
+    serverStart = performance.now();
+    seen.clear();
+    resourceIndex = performance.getEntriesByType('resource').length;
+    if (window === top) post('server');
+    broadcast('__yoinkNextServer');
+  };
+  window.__yoinkShowPage = () => {
+    isHidden = false;
+    for (const [video, player] of players) video.muted = player.isMuted;
+    broadcast('__yoinkShowPage');
+  };
   window.__yoinkStopDiscovery = () => {
     if (isStopped) return;
     isStopped = true;
     clearInterval(polling);
     changes.disconnect();
     for (const event of readinessEvents) document.removeEventListener(event, onReady, true);
-    for (const { stop } of pendingPlayback.values()) stop();
-    for (let i = 0; i < window.frames.length; i++) window.frames[i].postMessage('__yoinkStopDiscovery', '*');
+    for (const player of players.values()) player.cancel?.();
+    if (isHidden) document.querySelectorAll('video').forEach(video => video.pause());
+    players.clear();
+    broadcast('__yoinkStopDiscovery');
   };
   window.addEventListener('message', (event) => {
-    if (event.source === parent && event.data === '__yoinkStopDiscovery') window.__yoinkStopDiscovery();
+    if (event.source !== parent) return;
+    if (event.data === '__yoinkNextServer') window.__yoinkNextServer();
+    if (event.data === '__yoinkStopDiscovery') window.__yoinkStopDiscovery();
+    if (event.data === '__yoinkShowPage') window.__yoinkShowPage();
   });
 })();
