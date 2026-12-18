@@ -38,6 +38,39 @@ struct SnifferSourceTests {
         #expect(media.subtitles.map(\.language) == ["es"])
     }
 
+    @Test func cancellingAnInFlightBrowserProbeReleasesTheStreamBeforeTimeout() async throws {
+        let sniffer = Sniffer()
+        defer { sniffer.reset() }
+        let url = try pageURL("""
+            <video preload="none" src="video.mp4"></video>
+            <script>
+            window.fetch = async () => new Response(new ReadableStream({
+                pull() { window.isReading = true; },
+                cancel() { window.isCancelled = true; }
+            }, { highWaterMark: 0 }));
+            </script>
+            """)
+        var isFinished = false
+        let discovery = Task {
+            defer { isFinished = true }
+            return try await sniffer.find(url)
+        }
+        defer { discovery.cancel() }
+        let startDeadline = ContinuousClock.now + .seconds(5)
+        while (try? await sniffer.webView.evaluateJavaScript("window.isReading === true")) as? Bool != true {
+            try #require(ContinuousClock.now < startDeadline)
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        discovery.cancel()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while try await sniffer.webView.evaluateJavaScript("window.isCancelled === true") as? Bool != true || !isFinished {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        await #expect(throws: CancellationError.self) { _ = try await discovery.value }
+    }
+
     @Test func ignoredRangesDoNotTransferTheWholeFileAgainDuringDiscoveryAndSave() async throws {
         let video = try await MediaCommand.run(Downloader.ffmpegURL, [
             "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
@@ -75,14 +108,18 @@ struct SnifferSourceTests {
         #expect(inventory.streams.contains { $0.codec_type == "video" })
     }
 
-    private func find(in html: String, using sniffer: Sniffer) async throws -> FoundMedia {
+    private func pageURL(_ html: String) throws -> URL {
         let page = """
             <!doctype html>
             <base href="http://localhost:9/">
             <script>HTMLMediaElement.prototype.play = async () => {};</script>
             \(html)
             """
-        let url = try #require(URL(string: "data:text/html;base64,\(Data(page.utf8).base64EncodedString())"))
+        return try #require(URL(string: "data:text/html;base64,\(Data(page.utf8).base64EncodedString())"))
+    }
+
+    private func find(in html: String, using sniffer: Sniffer) async throws -> FoundMedia {
+        let url = try pageURL(html)
         let discovery = Task { try await sniffer.find(url) }
         let timeout = Task {
             try await Task.sleep(for: .seconds(20))
