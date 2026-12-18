@@ -17,13 +17,25 @@ final class ProgressTracker {
 }
 
 enum Downloader {
+    enum FileLayout: Equatable {
+        case whole
+        case ranges(Int)
+    }
+
     private static let chunkSize = 5 << 20
 
     static var ffmpegURL: URL {
         MediaCommand.tool("ffmpeg")
     }
 
-    static func fetch(_ url: URL, headers: [String: String], range: Range<Int>? = nil, attempts: Int = 3, timeout: TimeInterval = 30) async throws -> (Data, HTTPURLResponse) {
+    static func fetch(_ url: URL, headers: [String: String], range: Range<Int>? = nil, attempts: Int = 3, timeout: TimeInterval = 30, sampleSize: Int? = nil) async throws -> (Data, HTTPURLResponse) {
+        func validated(_ response: URLResponse) throws -> HTTPURLResponse {
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw YoinkError.downloadFailed("The video server refused the request")
+            }
+            return http
+        }
+
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue(Sniffer.userAgent, forHTTPHeaderField: "User-Agent")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
@@ -33,15 +45,21 @@ enum Downloader {
             try Task.checkCancellation()
             if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    lastError = YoinkError.downloadFailed("The video server refused the request")
-                    continue
+                if let sampleSize {
+                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    defer { bytes.task.cancel() }
+                    let http = try validated(response)
+                    var data = Data()
+                    for try await byte in bytes.prefix(sampleSize) { data.append(byte) }
+                    try Task.checkCancellation()
+                    return (data, http)
                 }
-                return (data, http)
+                let (data, response) = try await URLSession.shared.data(for: request)
+                return (data, try validated(response))
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 lastError = error
             }
         }
@@ -72,22 +90,32 @@ enum Downloader {
         return failed?.host
     }
 
-    static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+    static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+        let sampleSize = isSample ? range?.count : nil
         if let fetcher = media.fetcher {
             var lastError: Error = YoinkError.downloadFailed("Download failed")
             for attempt in 0..<(isProbe ? 1 : 3) {
                 try Task.checkCancellation()
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
-                do { return try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120) } catch { lastError = error }
+                do {
+                    return try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, sampleSize: sampleSize)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
+                    lastError = error
+                }
             }
             throw lastError
         }
-        let (data, response) = try await fetch(url, headers: media.requestHeaders(for: url), range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30)
+        let (data, response) = try await fetch(url, headers: media.requestHeaders(for: url), range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, sampleSize: sampleSize)
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
         return (data, total, response.statusCode == 206)
     }
 
-    static func probe(_ media: FoundMedia) async throws {
+    @discardableResult
+    static func probe(_ media: FoundMedia) async throws -> FoundMedia {
+        var media = media
         switch media.kind {
         case .hls:
             let (data, _, _) = try await get(media, media.url, isProbe: true)
@@ -99,13 +127,15 @@ enum Downloader {
                 track = try HLS.parseTrack(String(decoding: variantData, as: UTF8.self), base: variant.video)
             }
             guard let first = track.segments.first else { throw YoinkError.noVideo }
-            _ = try await get(media, first.url, range: first.byteRange ?? 0..<2, isProbe: true)
+            let range = first.byteRange?.prefix(2) ?? 0..<2
+            guard !range.isEmpty else { throw YoinkError.noVideo }
+            _ = try await get(media, first.url, range: range, isProbe: true, isSample: true)
         case .file:
-            let (data, _, _) = try await get(media, media.url, range: 0..<16, isProbe: true)
-            guard let first = data.first, ![UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains(first) else { throw YoinkError.noVideo }
+            media.fileLayout = try await fileLayout(media, isProbe: true)
         case .dash:
             _ = try await get(media, media.url, isProbe: true)
         }
+        return media
     }
 
     static func save(
@@ -233,9 +263,16 @@ enum Downloader {
         return (tracks, variant.subtitles, variant.selectedAudioLanguage)
     }
 
+    private static func fileLayout(_ media: FoundMedia, isProbe: Bool) async throws -> FileLayout {
+        let (data, total, isPartial) = try await get(media, media.url, range: 0..<16, isProbe: isProbe, isSample: true)
+        guard let first = data.first, ![UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains(first) else { throw YoinkError.noVideo }
+        guard isPartial, let size = total, size > 0 else { return .whole }
+        return .ranges(size)
+    }
+
     static func fileTrack(_ media: FoundMedia) async throws -> HLSTrack {
-        let (_, total, isPartial) = try await get(media, media.url, range: 0..<16)
-        guard isPartial, let size = total else {
+        let layout = if let layout = media.fileLayout { layout } else { try await fileLayout(media, isProbe: false) }
+        guard case .ranges(let size) = layout else {
             return HLSTrack(segments: [HLSSegment(url: media.url, duration: 0, byteRange: nil, keyURL: nil, iv: nil)])
         }
         let segments = stride(from: 0, to: size, by: chunkSize).map { start in
@@ -269,7 +306,11 @@ enum Downloader {
             func start(_ index: Int) {
                 let segment = segments[index]
                 group.addTask {
-                    var data = try await get(media, segment.url, range: segment.byteRange).data
+                    let result = try await get(media, segment.url, range: segment.byteRange)
+                    if media.kind == .file, let range = segment.byteRange {
+                        guard result.isPartial, result.data.count == range.count else { throw YoinkError.downloadFailed("The video server refused the request") }
+                    }
+                    var data = result.data
                     if let keyURL = segment.keyURL, let key = keyTable[keyURL], let iv = segment.iv {
                         data = try HLS.decrypt(data, key: key, iv: iv)
                     }

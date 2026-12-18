@@ -6,8 +6,12 @@
   const documentID = `${Date.now()}-${Math.random()}`;
   const videoIDs = new WeakMap();
   let nextVideoID = 0;
+  const changes = new MutationObserver(() => observeVideos());
   const ownerID = (video) => {
-    if (!videoIDs.has(video)) videoIDs.set(video, String(++nextVideoID));
+    if (!videoIDs.has(video)) {
+      videoIDs.set(video, String(++nextVideoID));
+      changes.observe(video, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    }
     return videoIDs.get(video);
   };
   const send = (raw, kind, language, videoID) => {
@@ -16,6 +20,8 @@
     const key = `${kind}:${videoID || ''}:${url}`;
     if (!/^https?:/.test(url) || seen.has(key)) return;
     seen.add(key);
+    if (kind === 'source') seen.add(`video:${videoID}:${url}`);
+    if (kind === 'video' || kind === 'source') seen.add(`net::${url}`);
     window.webkit.messageHandlers.yoink.postMessage({ url, kind, documentID, videoID: videoID || '', language: language || '', page: location.href, title: document.title });
   };
   const check = (raw) => { if (raw && mediaPattern.test(String(raw))) send(raw, 'net'); };
@@ -47,20 +53,29 @@
     '.jw-icon-display', '.vjs-big-play-button', '.plyr__control--overlaid', '.bmpui-ui-hugeplaybacktogglebutton',
     '[aria-label="Play" i]', '[aria-label="Play Video" i]', 'button.play', '.play-button', '#play', '.btn-play',
   ];
-  let attempts = 0;
-  setInterval(() => {
-    for (const entry of performance.getEntriesByType('resource')) check(entry.name);
+  const observeVideos = () => {
     document.querySelectorAll('video track[kind="subtitles"], video track[kind="captions"]').forEach((track) => {
       if (track.src) send(track.src, 'subtitle', track.srclang, ownerID(track.closest('video')));
     });
     document.querySelectorAll('video, video source').forEach((element) => {
       const source = element.currentSrc || element.src;
       const video = element.tagName === 'VIDEO' ? element : element.closest('video');
-      if (source && !source.startsWith('blob:')) send(source, 'video', '', ownerID(video));
-      if (element.tagName === 'VIDEO') {
-        element.muted = true;
-        if (element.paused) element.play().catch(() => {});
-      }
+      const videoID = ownerID(video);
+      if (source && !source.startsWith('blob:')) send(source, element === video ? 'video' : 'source', '', videoID);
+    });
+  };
+  const observe = () => {
+    observeVideos();
+    for (const entry of performance.getEntriesByType('resource')) check(entry.name);
+  };
+  document.addEventListener('DOMContentLoaded', observe, { once: true });
+
+  let attempts = 0;
+  setInterval(() => {
+    observe();
+    document.querySelectorAll('video').forEach((video) => {
+      video.muted = true;
+      if (video.paused) video.play().catch(() => {});
     });
     if (attempts++ % 3 !== 0 || attempts > 30) return;
     for (const selector of playSelectors) document.querySelector(selector)?.click();
