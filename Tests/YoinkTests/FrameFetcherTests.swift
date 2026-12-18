@@ -221,7 +221,80 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         ])
     }
 
+    func testSaveRejectsVersionChangeFromPrefixOrBetweenPieces() async throws {
+        let (webView, source) = try await loadFrame("""
+            window.fetch = async (url, options) => {
+                const [, start, end] = /^bytes=(\\d+)-(\\d+)$/.exec(options.headers.Range).map(Number);
+                const headers = { 'Content-Range': `bytes ${start}-${end}/524288` };
+                if (end === 15) {
+                    if (window.isPrefixTagged) headers.ETag = '"old"';
+                } else {
+                    headers.ETag = !window.isPrefixTagged && start === 0 ? '"old"' : '"new"';
+                }
+                return new Response(new Uint8Array(end - start + 1).fill(headers.ETag === '"new"' ? 67 : 66), { status: 206, headers });
+            };
+            """)
+        for isPrefixTagged in [true, false] {
+            _ = try await webView.evaluateJavaScript("window.isPrefixTagged = \(isPrefixTagged)")
+            let media = try await Downloader.probe(source)
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
+            defer { try? FileManager.default.removeItem(at: output) }
+            do {
+                _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+                XCTFail("Saved conflicting file versions")
+            } catch is Downloader.InvalidRange {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.appendingPathExtension("part").path))
+        }
+    }
+
+    func testSaveRecoversFromTruncatedAES128SegmentButRejectsUnsupportedProtection() async throws {
+        let video = try await MediaCommand.run(Downloader.ffmpegURL, [
+            "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
+        ])
+        let (_, source) = try await loadFrame("""
+            window.fetch = async url => {
+                if (url.endsWith('.m3u8')) {
+                    const method = url.endsWith('protected.m3u8') ? 'SAMPLE-AES' : 'AES-128';
+                    return new Response(`#EXTM3U
+            #EXT-X-KEY:METHOD=${method},URI="key"
+            #EXTINF:1,
+            truncated.ts
+            #EXT-X-ENDLIST`);
+                }
+                if (url.endsWith('key')) return new Response(new Uint8Array(16));
+                if (url.endsWith('truncated.ts')) return new Response(new Uint8Array(15));
+                return new Response(Uint8Array.from(atob('\(video.base64EncodedString())'), c => c.charCodeAt(0)));
+            };
+            """)
+        let sibling = try await Downloader.probe(source)
+        let base = source.url.deletingLastPathComponent()
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-clear-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        var protected = FoundMedia(url: base.appendingPathComponent("protected.m3u8"), kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher)
+        protected.alternatives = [sibling]
+        do {
+            _ = try await Downloader.save(protected, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+            XCTFail("Accepted unsupported protection")
+        } catch YoinkError.downloadFailed(let reason) {
+            XCTAssertEqual(reason, "This video is copy-protected")
+        }
+        var damaged = try await Downloader.probe(FoundMedia(url: base.appendingPathComponent("damaged.m3u8"), kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher))
+        damaged.alternatives = [sibling]
+        _ = try await Downloader.save(damaged, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+        let inventory = try await MediaInventory.read(output)
+        XCTAssertTrue(inventory.streams.contains { $0.codec_type == "video" })
+    }
+
     func testSavePreservesVideoWhenFourParallelRangesFinishInReverseOrder() async throws {
+        try await verifyReverseOrder(isTagged: false)
+    }
+
+    func testSavePreservesVideoWhenStableTaggedRangesFinishInReverseOrder() async throws {
+        try await verifyReverseOrder(isTagged: true)
+    }
+
+    private func verifyReverseOrder(isTagged: Bool) async throws {
         let video = try await MediaCommand.run(Downloader.ffmpegURL, [
             "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=960x540:r=30:d=2", "-c:v", "mpeg4", "-g", "1", "-q:v", "2", "-f", "matroska", "-"
         ])
@@ -232,6 +305,10 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
             window.responses = [];
             window.fetch = (url, options) => new Promise((resolve, reject) => {
                 const [, start, end] = /^bytes=(\\d+)-(\\d+)$/.exec(options.headers.Range).map(Number);
+                const tag = \(isTagged) ? { ETag: '"stable"' } : {};
+                if (end === 15) return resolve(new Response(video.subarray(0, 16), {
+                    status: 206, headers: { ...tag, 'Content-Range': `bytes 0-15/${video.length}` }
+                }));
                 const timeout = setTimeout(() => reject(new Error('Expected four concurrent ranges')), 5000);
                 pending.push({ start, end, resolve, timeout });
                 if (pending.length !== 4) return;
@@ -240,13 +317,12 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
                     window.responses.push(part.start);
                     part.resolve(new Response(video.subarray(part.start, part.end + 1), {
                         status: 206,
-                        headers: { 'Content-Range': `bytes ${part.start}-${part.end}/${video.length}` }
+                        headers: { ...tag, 'Content-Range': `bytes ${part.start}-${part.end}/${video.length}` }
                     }));
                 }
             });
             """)
-        var media = source
-        media.fileLayout = .ranges(video.count)
+        let media = try await Downloader.probe(source)
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-frame-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: output) }
 

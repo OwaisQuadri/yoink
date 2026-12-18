@@ -19,7 +19,15 @@ final class ProgressTracker {
 enum Downloader {
     enum FileLayout: Equatable {
         case whole
-        case ranges(Int)
+        case ranges(Int, strongETag: String? = nil)
+    }
+
+    typealias Response = (data: Data, total: Int?, isPartial: Bool, url: URL, strongETag: String?)
+
+    static func strongETag(_ header: String?) -> String? {
+        guard let tag = header?.trimmingCharacters(in: CharacterSet(charactersIn: " \t")),
+              tag.wholeMatch(of: #/"[\x21\x23-\x7E\x80-\xFF]*"/#) != nil else { return nil }
+        return tag
     }
 
     struct InvalidRange: LocalizedError {
@@ -234,7 +242,7 @@ enum Downloader {
         return (result.data, result.total, result.isPartial)
     }
 
-    private static func getResponse(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool, url: URL) {
+    private static func getResponse(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> Response {
         guard isNetworkURL(url) else { throw YoinkError.noVideo }
         let headers = isProbe || media.fetcher == nil ? media.requestHeaders(for: url) : [:]
         if isProbe { media.probeAccess?.record(url, cookie: headers["Cookie"]) }
@@ -245,7 +253,9 @@ enum Downloader {
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
                 do {
                     let result = try await fetcher.fetchResponse(url, range: range, timeout: isProbe ? 10 : 120, isSample: isSample, fileSize: fileSize) { target in
-                        if isProbe, target != url { media.probeAccess?.record(target, cookie: media.requestHeaders(for: target)["Cookie"]) }
+                        guard isProbe else { return }
+                        media.probeAccess?.recordBrowserRedirect()
+                        if target != url { media.probeAccess?.record(target, cookie: media.requestHeaders(for: target)["Cookie"]) }
                     }
                     try Task.checkCancellation()
                     return result
@@ -265,7 +275,7 @@ enum Downloader {
         let target = response.url ?? url
         guard isNetworkURL(target) else { throw YoinkError.noVideo }
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
-        return (data, total, response.statusCode == 206, target)
+        return (data, total, response.statusCode == 206, target, strongETag(response.value(forHTTPHeaderField: "ETag")))
     }
 
     @discardableResult
@@ -370,7 +380,7 @@ enum Downloader {
 
     private static func isSourceFailure(_ error: Error) -> Bool {
         switch error {
-        case is InvalidRange, YoinkError.noVideo:
+        case is InvalidRange, is HLS.CorruptSegment, YoinkError.noVideo:
             return true
         case let error as URLError:
             return error.code != .cancelled
@@ -497,18 +507,19 @@ enum Downloader {
     }
 
     private static func fileSample(_ media: FoundMedia, isProbe: Bool) async throws -> FileSample {
-        let (data, total, isPartial) = try await get(media, media.url, range: 0..<16, isProbe: isProbe, isSample: true)
+        let sample = try await getResponse(media, media.url, range: 0..<16, isProbe: isProbe, isSample: true)
+        let data = sample.data
         if data.starts(with: "#EXTM3U".utf8) { return .hls }
         guard let first = data.first, ![UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains(first) else { throw YoinkError.noVideo }
-        guard isPartial, let size = total else { return .file(.whole) }
+        guard sample.isPartial, let size = sample.total else { return .file(.whole) }
         guard size <= 1 << 40 else { throw InvalidRange() }
-        return .file(.ranges(size))
+        return .file(.ranges(size, strongETag: sample.strongETag))
     }
 
     static func fileTrack(_ media: FoundMedia) async throws -> HLSTrack {
         let sample = if let layout = media.fileLayout { FileSample.file(layout) } else { try await fileSample(media, isProbe: false) }
         guard case .file(let layout) = sample else { throw YoinkError.noVideo }
-        guard case .ranges(let size) = layout else {
+        guard case .ranges(let size, let strongETag) = layout else {
             return HLSTrack(segments: [HLSSegment(url: media.url, duration: 0, byteRange: nil, keyURL: nil, iv: nil)])
         }
         let minimumRangeSize = media.fetcher == nil && media.kind == .file ? 128 << 10 : 256 << 10
@@ -520,7 +531,7 @@ enum Downloader {
             let end = start + length + (index < extra ? 1 : 0)
             return HLSSegment(url: media.url, duration: 0, byteRange: start..<end, keyURL: nil, iv: nil)
         }
-        return HLSTrack(segments: segments)
+        return HLSTrack(segments: segments, fileETag: strongETag)
     }
 
     private static func download(_ track: HLSTrack, media: FoundMedia, to file: URL, tracker: ProgressTracker, isVideo: Bool = false) async throws -> TransportTimeline {
@@ -542,7 +553,8 @@ enum Downloader {
         let segments = track.segments
         let fileSize = media.kind == .file ? segments.last?.byteRange?.upperBound : nil
 
-        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+        try await withThrowingTaskGroup(of: (Int, Data, String?).self) { group in
+            var fileETag = track.fileETag
             var nextStart = 0
             var nextWrite = 0
             var pending: [Int: Data] = [:]
@@ -551,7 +563,7 @@ enum Downloader {
             func start(_ index: Int) {
                 let segment = segments[index]
                 group.addTask {
-                    let result = try await get(media, segment.url, range: segment.byteRange, fileSize: fileSize)
+                    let result = try await getResponse(media, segment.url, range: segment.byteRange, fileSize: fileSize)
                     if let fileSize, let range = segment.byteRange {
                         guard result.isPartial, result.total == fileSize, result.data.count == range.count else { throw InvalidRange() }
                     }
@@ -559,7 +571,7 @@ enum Downloader {
                     if let keyURL = segment.keyURL, let key = keyTable[keyURL], let iv = segment.iv {
                         data = try HLS.decrypt(data, key: key, iv: iv)
                     }
-                    return (index, data)
+                    return (index, data, result.strongETag)
                 }
             }
             func refill() {
@@ -570,8 +582,12 @@ enum Downloader {
                 }
             }
             refill()
-            for try await (index, data) in group {
+            for try await (index, data, strongETag) in group {
                 try Task.checkCancellation()
+                if fileSize != nil, let strongETag {
+                    if let fileETag, fileETag != strongETag { throw InvalidRange() }
+                    fileETag = strongETag
+                }
                 active -= 1
                 pending[index] = data
                 while let ready = pending.removeValue(forKey: nextWrite) {

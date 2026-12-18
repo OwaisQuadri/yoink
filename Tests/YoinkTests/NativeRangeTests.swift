@@ -43,7 +43,22 @@ struct NativeRangeTests {
         }
     }
 
-    private func serve(sample: String, length: Int, payload: String? = nil, payloadLength: Int = 0) async throws -> (NWListener, FoundMedia) {
+    @Test(arguments: [true, false])
+    func saveRejectsVersionChangeFromPrefixOrBetweenPieces(isPrefixTagged: Bool) async throws {
+        let tag = isPrefixTagged ? "\r\nETag: \"old\"" : ""
+        let (listener, source) = try await serve(sample: "206 Partial Content\r\nContent-Range: bytes 0-15/524288\(tag)", length: 16, isPrefixTagged: isPrefixTagged)
+        defer { listener.cancel() }
+        let media = try await Downloader.probe(source)
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-native-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: output) }
+        await #expect(throws: Downloader.InvalidRange.self) {
+            _ = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: []), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+        }
+        #expect(!FileManager.default.fileExists(atPath: output.path))
+        #expect(!FileManager.default.fileExists(atPath: output.appendingPathExtension("part").path))
+    }
+
+    private func serve(sample: String, length: Int, payload: String? = nil, payloadLength: Int = 0, isPrefixTagged: Bool? = nil) async throws -> (NWListener, FoundMedia) {
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         let listener = try NWListener(using: parameters, on: .any)
@@ -63,6 +78,10 @@ struct NativeRangeTests {
                         response = ("200 OK", Data(playlist.utf8))
                     } else if headers.contains("\r\nrange: bytes=0-15\r\n") || headers.contains("\r\nrange: bytes=0-1\r\n") {
                         response = (sample, Data(repeating: 0x42, count: length))
+                    } else if let isPrefixTagged, let match = headers.firstMatch(of: #/range: bytes=([0-9]+)-([0-9]+)/#),
+                              let start = Int(match.1), let end = Int(match.2), start <= end, end < 524288 {
+                        let tag = !isPrefixTagged && start == 0 ? "old" : "new"
+                        response = ("206 Partial Content\r\nContent-Range: bytes \(start)-\(end)/524288\r\nETag: \"\(tag)\"", Data(repeating: tag == "old" ? 0x42 : 0x43, count: end - start + 1))
                     } else if let payload, headers.contains("\r\nrange: bytes=16-31\r\n") || !headers.contains("\r\nrange:") {
                         response = (payload, Data(repeating: 0x42, count: payloadLength))
                     } else {

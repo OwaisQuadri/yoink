@@ -32,11 +32,10 @@
       const isFresh = requestID > (lastOwnedRequest.get(url) ?? 0);
       post(kind, { url, isFresh });
     };
-    const isKnown = mediaPattern.test(url);
-    if (isKnown) send('net');
+    if (mediaPattern.test(url)) send('net');
     let isPending = false;
     const begin = () => {
-      if (isKnown || isPending || attempt !== server || isStopped) return false;
+      if (isPending || attempt !== server || isStopped) return false;
       isPending = true;
       if (++attempt.pending === 1) post('pending', { isPending: true });
       return true;
@@ -92,9 +91,9 @@
           const type = this.getResponseHeader('content-type') || '';
           if (/mpegurl/i.test(type)) request.send('hls');
           else if (/dash\+xml/i.test(type)) request.send('dash');
-          else if (isStateChange) return;
-          else if ((this.responseType === '' || this.responseType === 'text') && this.responseText.startsWith('#EXTM3U')) request.send('hls');
-        } catch { if (isStateChange) return; }
+          else if (!isStateChange && (this.responseType === '' || this.responseType === 'text') && this.responseText.startsWith('#EXTM3U')) request.send('hls');
+        } catch {}
+        if (isStateChange) return;
       }
       for (const name of requestEvents) this.removeEventListener(name, complete, true);
       if (requests.get(this) === request) requests.delete(this);

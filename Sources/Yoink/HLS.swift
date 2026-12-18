@@ -13,6 +13,7 @@ struct HLSSegment {
 struct HLSTrack {
     var initSegment: HLSSegment?
     var segments: [HLSSegment] = []
+    var fileETag: String?
 }
 
 enum HLS {
@@ -112,7 +113,12 @@ enum HLS {
         return track
     }
 
+    struct CorruptSegment: LocalizedError {
+        var errorDescription: String? { "Couldn’t decrypt the video" }
+    }
+
     static func decrypt(_ data: Data, key: Data, iv: Data) throws -> Data {
+        guard !data.isEmpty, data.count.isMultiple(of: kCCBlockSizeAES128) else { throw CorruptSegment() }
         var output = Data(count: data.count + kCCBlockSizeAES128)
         var written = 0
         let outputCapacity = output.count
@@ -128,6 +134,7 @@ enum HLS {
                 }
             }
         }
+        if status == kCCDecodeError || status == kCCAlignmentError { throw CorruptSegment() }
         guard status == kCCSuccess else { throw YoinkError.downloadFailed("Couldn’t decrypt the video") }
         return output.prefix(written)
     }

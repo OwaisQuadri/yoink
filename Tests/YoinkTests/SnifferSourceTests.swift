@@ -77,15 +77,20 @@ struct SnifferSourceTests {
         #expect(media.subtitles.map(\.url.lastPathComponent) == ["main.vtt"])
     }
 
-    @Test func extensionlessFetchStartedDuringPlaybackOutranksTheWorkingPreviewAfterPlaybackSettles() async throws {
-        let episode = try await videoFixture()
-        let sniffer = Sniffer(dataStore: .nonPersistent())
-        defer { sniffer.reset() }
+    private func interceptPageFetch(_ sniffer: Sniffer) throws {
         let controller = sniffer.webView.configuration.userContentController
         let script = try #require(controller.userScripts.first)
         controller.removeAllUserScripts()
         controller.addUserScript(WKUserScript(source: "window.fetch = (...args) => window.respond(...args);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.addUserScript(script)
+    }
+
+    @Test(arguments: ["/episode", "/episode?name=movie.mp4"])
+    func delayedPlaylistFetchOutranksTheWorkingPreviewAfterPlaybackSettles(address: String) async throws {
+        let episode = try await videoFixture()
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        try interceptPageFetch(sniffer)
         let media = try await find(in: """
             <video preload="none" src="preview.mp4"><track kind="captions" src="preview.vtt" srclang="en"></video>
             <script>
@@ -98,7 +103,7 @@ struct SnifferSourceTests {
                     return new Response(video);
                 }
                 if (url.endsWith('episode.ts')) return new Response(video);
-                if (url === '/episode') {
+                if (url === '\(address)') {
                     await previewProbe;
                     await new Promise(resolve => setTimeout(resolve, 450));
                 }
@@ -106,7 +111,7 @@ struct SnifferSourceTests {
                     headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
                 });
             };
-            document.querySelector('video').play = async () => { void fetch('/episode'); };
+            document.querySelector('video').play = async () => { void fetch('\(address)'); };
             </script>
             """, using: sniffer)
 
@@ -116,6 +121,45 @@ struct SnifferSourceTests {
         try await verifySavedVideo(media)
         let savedPayload = try await sniffer.webView.evaluateJavaScript("window.savedPayload")
         #expect(savedPayload as? String == "/episode.ts")
+    }
+
+    @Test(arguments: [false, true])
+    func finishedHLSPreviewWaitsForPendingAccessButNotForever(isStuck: Bool) async throws {
+        let episode = try await videoFixture()
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        try interceptPageFetch(sniffer)
+        let media = try await find(in: """
+            <video preload="none" src="preview.m3u8"></video>
+            <script>
+            const previewProbe = new Promise(resolve => { window.previewProbed = resolve; });
+            const video = document.querySelector('video');
+            video.play = async () => {
+                if (video.src.endsWith('preview.m3u8')) void fetch('/access').then(() => { video.src = 'episode.m3u8'; });
+            };
+            window.respond = async (url, options) => {
+                if (url === '/access') {
+                    await previewProbe;
+                    if (\(isStuck)) return new Promise(() => {});
+                    await new Promise(resolve => setTimeout(resolve, 450));
+                    return new Response('granted');
+                }
+                if (url.endsWith('.m3u8')) {
+                    const segment = url.endsWith('preview.m3u8') ? 'preview.ts' : 'episode.ts';
+                    return new Response(`#EXTM3U\\n#EXTINF:1,\\n${segment}\\n#EXT-X-ENDLIST`);
+                }
+                if (url.endsWith('preview.ts')) window.previewProbed();
+                if (!options.headers.Range) window.savedPayload = new URL(url).pathname;
+                return new Response(Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0)));
+            };
+            </script>
+            """, using: sniffer, timeout: .seconds(9))
+
+        let expected = isStuck ? "/preview.ts" : "/episode.ts"
+        #expect(media.hlsSelection?.video.segments.first?.url.path == expected)
+        try await verifySavedVideo(media)
+        let savedPayload = try await sniffer.webView.evaluateJavaScript("window.savedPayload")
+        #expect(savedPayload as? String == expected)
     }
 
     @Test func secondPlayerRevealedDuringASuccessfulPreviewProbeWinsWithItsOwnCaptions() async throws {
@@ -548,14 +592,15 @@ struct SnifferSourceTests {
         #expect(track.segments.first?.byteRange == 0..<131_072)
     }
 
-    @Test func playbackCookieReclassifiesAnExtensionlessHLSPreviewAsAnMP4Episode() async throws {
+    @Test(arguments: [false, true])
+    func playbackCookieReclassifiesAnExtensionlessHLSPreviewAsAnMP4Episode(isBrowserReported: Bool) async throws {
         let episode = try await MediaCommand.run(Downloader.ffmpegURL, [
             "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "-"
         ])
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
         let path = "/\(UUID().uuidString)"
-        let media = try await discoverAfterCookie(sniffer, path: path, source: "\(path)/stream", response: """
+        let media = try await discoverAfterCookie(sniffer, path: path, source: "\(path)/stream", isBrowserReported: isBrowserReported, response: """
             if (url.endsWith('preview.ts')) {
                 window.probes++;
                 return new Response(new Uint8Array(2));
@@ -572,11 +617,12 @@ struct SnifferSourceTests {
         try await verifySavedVideo(media)
     }
 
-    @Test func cookieScopedToTheRedirectTargetInvalidatesTheFinishedPublicPreview() async throws {
+    @Test(arguments: ["/private/", "/middle/"])
+    func cookieScopedToARedirectHopInvalidatesTheFinishedPublicPreview(cookiePath: String) async throws {
         let episode = try await videoFixture()
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
-        let media = try await discoverAfterCookie(sniffer, path: "/private/", source: "/start.m3u8", response: """
+        let media = try await discoverAfterCookie(sniffer, path: cookiePath, source: "/start.m3u8", response: """
             if (url.endsWith('/start.m3u8')) {
                 const segment = window.isAuthorized ? '/episode.ts' : '/preview.ts';
                 const response = new Response(`#EXTM3U\\n#EXTINF:1,\\n${segment}\\n#EXT-X-ENDLIST`);
@@ -647,6 +693,46 @@ struct SnifferSourceTests {
         #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
     }
 
+    enum SiteCookie: CaseIterable {
+        case rotatingDenied, rotatingPreview, stableOnRetry
+    }
+
+    @Test(arguments: SiteCookie.allCases, [false, true])
+    func siteCookieChangesAllowOnlyOneFreshPlaylistCheck(cookie: SiteCookie, isPageVisible: Bool) async throws {
+        let episode = try await videoFixture()
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
+        let media = try await find(in: """
+            <video preload="none"><source src="stream.m3u8"><source src="backup.mkv"></video>
+            <script>
+            if (\(isPageVisible)) window.__yoinkShowPage();
+            const episode = Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0));
+            window.checks = 0;
+            window.fetch = async url => {
+                if (url.endsWith('backup.mkv') || url.endsWith('episode.ts')) return new Response(episode);
+                const isPlaylist = url.endsWith('stream.m3u8');
+                if (isPlaylist) window.checks++;
+                const isAuthorized = \(cookie == .stableOnRetry) && window.checks > 1;
+                if (!isAuthorized && window.checks <= 3) await window.webkit.messageHandlers.setCookie.postMessage('/');
+                if (\(cookie == .rotatingDenied)) return new Response(null, { status: 403 });
+                if (!isPlaylist) return new Response(new Uint8Array(2));
+                const segment = isAuthorized ? 'episode.ts' : 'preview.ts';
+                return new Response(`#EXTM3U\\n#EXTINF:1,\\n${segment}\\n#EXT-X-ENDLIST`);
+            };
+            </script>
+            """, using: sniffer, timeout: .seconds(9))
+
+        let checks = try await sniffer.webView.evaluateJavaScript("window.checks")
+        #expect(checks as? Int == 2)
+        if cookie == .stableOnRetry {
+            #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
+        } else {
+            #expect(media.url.path == "/backup.mkv")
+        }
+        try await verifySavedVideo(media)
+    }
+
     @Test func exhaustedPlaylistRecoversWhenOnlyTheSegmentCookieChanges() async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
@@ -693,7 +779,7 @@ struct SnifferSourceTests {
         #expect(media.requestHeaders(for: segment)["Cookie"]?.contains("access=granted") == true)
     }
 
-    private func discoverAfterCookie(_ sniffer: Sniffer, path: String, source: String, response: String, isDirectPreviewServed: () -> Bool = { false }) async throws -> FoundMedia {
+    private func discoverAfterCookie(_ sniffer: Sniffer, path: String, source: String, isBrowserReported: Bool = false, response: String, isDirectPreviewServed: () -> Bool = { false }) async throws -> FoundMedia {
         let store = sniffer.webView.configuration.websiteDataStore.httpCookieStore
         let cookie = try #require(HTTPCookie(properties: [.domain: "localhost", .path: path, .name: "access", .value: "granted"]))
         defer { store.delete(cookie, completionHandler: nil) }
@@ -703,11 +789,19 @@ struct SnifferSourceTests {
                 <script>
                 window.probes = 0;
                 document.querySelector('video').play = () => new Promise(resolve => { window.resumePlayback = resolve; });
+                if (\(isBrowserReported)) {
+                    window.__yoinkScan();
+                    const request = new XMLHttpRequest();
+                    request.open('GET', '\(source)');
+                    request.responseType = 'arraybuffer';
+                    request.getResponseHeader = () => 'application/vnd.apple.mpegurl';
+                    request.dispatchEvent(new Event('load'));
+                }
                 window.fetch = async (url, options) => {
                     \(response)
                 };
                 </script>
-                """, using: sniffer)
+                """, using: sniffer, timeout: isBrowserReported ? .seconds(9) : .seconds(20))
         }
         defer { discovery.cancel() }
         let deadline = ContinuousClock.now + .seconds(5)
@@ -1015,11 +1109,11 @@ struct SnifferSourceTests {
         return try #require(URL(string: "data:text/html;base64,\(Data(page.utf8).base64EncodedString())"))
     }
 
-    private func find(in html: String, using sniffer: Sniffer, isNativePlayback: Bool = false) async throws -> FoundMedia {
+    private func find(in html: String, using sniffer: Sniffer, isNativePlayback: Bool = false, timeout: Duration = .seconds(20)) async throws -> FoundMedia {
         let url = try pageURL(html, isNativePlayback: isNativePlayback)
         let discovery = Task { try await sniffer.find(url) }
-        let timeout = Task {
-            try await Task.sleep(for: .seconds(20))
+        let watchdog = Task {
+            try await Task.sleep(for: timeout)
             if isNativePlayback {
                 let state = try? await sniffer.webView.evaluateJavaScript("""
                     JSON.stringify({ events: window.playbackEvents, paused: video.paused, readyState: video.readyState,
@@ -1029,7 +1123,7 @@ struct SnifferSourceTests {
             }
             discovery.cancel()
         }
-        defer { timeout.cancel() }
+        defer { watchdog.cancel() }
         return try await discovery.value
     }
 }
