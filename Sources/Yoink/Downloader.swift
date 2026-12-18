@@ -127,6 +127,7 @@ enum Downloader {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw YoinkError.downloadFailed("The video server refused the request")
             }
+            if range == nil, http.statusCode != 200 { throw InvalidRange() }
             return http
         }
 
@@ -193,14 +194,13 @@ enum Downloader {
     }
 
     static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
-        let isFile = media.kind == .file && url == media.url
         if let fetcher = media.fetcher {
             var lastError: Error = YoinkError.downloadFailed("Download failed")
             for attempt in 0..<(isProbe ? 1 : 3) {
                 try Task.checkCancellation()
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
                 do {
-                    let result = try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isFile: isFile, isSample: isSample, fileSize: fileSize)
+                    let result = try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isSample: isSample, fileSize: fileSize)
                     try Task.checkCancellation()
                     return result
                 } catch let error as InvalidRange {
@@ -216,7 +216,6 @@ enum Downloader {
             throw lastError
         }
         let (data, response) = try await fetch(url, headers: media.requestHeaders(for: url), range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, isSample: isSample, fileSize: fileSize)
-        if isFile, range == nil, response.statusCode != 200 { throw InvalidRange() }
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
         return (data, total, response.statusCode == 206)
     }
@@ -291,7 +290,7 @@ enum Downloader {
             do {
                 let source = attempt == 0 ? media : try await probeAlternative(media.alternatives[attempt - 1])
                 let tracker = await ProgressTracker(onProgress: onProgress)
-                return try await acquireSource(source, work: directory, tracker: tracker, subtitleChoice: subtitleChoice, isVideoRequired: !media.alternatives.isEmpty)
+                return try await acquireSource(source, work: directory, tracker: tracker, subtitleChoice: subtitleChoice)
             } catch {
                 try Task.checkCancellation()
                 guard attempt < media.alternatives.count, isSourceFailure(error) else { throw error }
@@ -330,7 +329,7 @@ enum Downloader {
         }
     }
 
-    private static func acquireSource(_ media: FoundMedia, work: URL, tracker: ProgressTracker, subtitleChoice: SubtitleChoice, isVideoRequired: Bool) async throws -> (URL, [SubtitleTrack], String?) {
+    private static func acquireSource(_ media: FoundMedia, work: URL, tracker: ProgressTracker, subtitleChoice: SubtitleChoice) async throws -> (URL, [SubtitleTrack], String?) {
         let inputs: [String]
         var selectedAudioLanguage: String?
         var subtitles = media.subtitles
@@ -373,12 +372,10 @@ enum Downloader {
         }
         let staged = work.appendingPathComponent("video.mkv")
         try await remux(inputs, audioInput: inputs.count > 1 ? 1 : 0, headers: media.kind == .dash ? media.headers : [:], to: staged)
-        guard isVideoRequired || !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
         let stagedInventory = try await MediaInventory.read(staged)
-        let video = stagedInventory.streams.first { $0.codec_type == "video" }
-        if isVideoRequired && video == nil { throw YoinkError.noVideo }
+        guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }) else { throw YoinkError.noVideo }
         guard !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
-        let videoStart = video?.start_time.flatMap(Double.init) ?? 0
+        let videoStart = video.start_time.flatMap(Double.init) ?? 0
         let formatStart = stagedInventory.format.start_time.flatMap(Double.init) ?? 0
         let presentationShift: Int
         do {

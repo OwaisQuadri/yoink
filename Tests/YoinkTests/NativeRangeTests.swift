@@ -26,6 +26,23 @@ struct NativeRangeTests {
         }
     }
 
+    @Test
+    func validProbeDoesNotAllowUnsolicitedPartialHLSObjects() async throws {
+        let (listener, source) = try await serve(sample: "206 Partial Content\r\nContent-Range: bytes 0-1/64", length: 2,
+                                                 payload: "206 Partial Content\r\nContent-Range: bytes 0-15/64", payloadLength: 16)
+        defer { listener.cancel() }
+        let playlist = source.url.deletingLastPathComponent().appendingPathComponent("video.m3u8")
+        let media = try await Downloader.probe(FoundMedia(url: playlist, kind: .hls, title: "Video", headers: [:]))
+        let track = try #require(media.hlsSelection?.video)
+        let initialization = try #require(track.initSegment)
+        let segment = try #require(track.segments.first)
+        for object in [initialization, segment] {
+            await #expect(throws: Downloader.InvalidRange.self) {
+                _ = try await Downloader.get(media, object.url, range: object.byteRange)
+            }
+        }
+    }
+
     private func serve(sample: String, length: Int, payload: String? = nil, payloadLength: Int = 0) async throws -> (NWListener, FoundMedia) {
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
@@ -40,16 +57,19 @@ struct NativeRangeTests {
                         if request.count < 8192 { receive(request) } else { connection.cancel() }
                         return
                     }
-                    let response: (String, Int)
-                    if headers.contains("\r\nrange: bytes=0-15\r\n") {
-                        response = (sample, length)
-                    } else if let payload, headers.contains("\r\nrange: bytes=16-31\r\n") {
-                        response = (payload, payloadLength)
+                    let response: (String, Data)
+                    if headers.hasPrefix("get /video.m3u8 ") {
+                        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nsegment.m4s\n#EXT-X-ENDLIST"
+                        response = ("200 OK", Data(playlist.utf8))
+                    } else if headers.contains("\r\nrange: bytes=0-15\r\n") || headers.contains("\r\nrange: bytes=0-1\r\n") {
+                        response = (sample, Data(repeating: 0x42, count: length))
+                    } else if let payload, headers.contains("\r\nrange: bytes=16-31\r\n") || !headers.contains("\r\nrange:") {
+                        response = (payload, Data(repeating: 0x42, count: payloadLength))
                     } else {
-                        response = ("400 Bad Request", 0)
+                        response = ("400 Bad Request", Data())
                     }
                     var bytes = Data("HTTP/1.1 \(response.0)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
-                    bytes.append(Data(repeating: 0x42, count: response.1))
+                    bytes.append(response.1)
                     connection.send(content: bytes, completion: .contentProcessed { _ in connection.cancel() })
                 }
             }

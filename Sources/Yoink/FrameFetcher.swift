@@ -18,7 +18,7 @@ final class FrameFetcher {
                 response.body?.cancel().catch(() => {});
                 response = await fetch(url, { headers: {}, signal: controller.signal });
             }
-            if ((isHiddenRange || (isFile && !range)) && response.ok && response.status !== 200) {
+            if ((isHiddenRange || !range) && response.ok && response.status !== 200) {
                 controller.abort();
                 return { isInvalidRange: true };
             }
@@ -84,13 +84,13 @@ final class FrameFetcher {
         self.frame = frame
     }
 
-    func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isFile: Bool, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+    func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
         let requested = try range.map { try Downloader.RequestedRange($0, isSample: isSample, fileSize: fileSize) }
         let requestID = UUID().uuidString
         let arguments: [String: Any] = [
             "url": url.absoluteString, "range": requested?.header ?? "", "timeout": Int(timeout * 1000),
             "isPrefixSample": isSample && range?.lowerBound == 0, "requestID": requestID,
-            "isFile": isFile, "rangeLength": range?.count ?? 0
+            "rangeLength": range?.count ?? 0
         ]
         let gate = Gate()
         return try await withTaskCancellationHandler {
