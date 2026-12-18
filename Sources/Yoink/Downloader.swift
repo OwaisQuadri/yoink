@@ -26,7 +26,7 @@ enum Downloader {
         var errorDescription: String? { "The video server returned the wrong byte range" }
     }
 
-    private static let directRequests = 12
+    private static let directRequests = 16
     private static let rangeSession: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.httpMaximumConnectionsPerHost = directRequests
@@ -105,7 +105,7 @@ enum Downloader {
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            if remaining != 0, (task.response as? HTTPURLResponse)?.statusCode == 206 {
+            if error == nil, remaining != 0, (task.response as? HTTPURLResponse)?.statusCode == 206 {
                 chunks.continuation.finish(throwing: InvalidRange())
             } else {
                 chunks.continuation.finish(throwing: error)
@@ -193,13 +193,14 @@ enum Downloader {
     }
 
     static func get(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+        let isFile = media.kind == .file && url == media.url
         if let fetcher = media.fetcher {
             var lastError: Error = YoinkError.downloadFailed("Download failed")
             for attempt in 0..<(isProbe ? 1 : 3) {
                 try Task.checkCancellation()
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
                 do {
-                    return try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isSample: isSample, fileSize: fileSize)
+                    return try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isFile: isFile, isSample: isSample, fileSize: fileSize)
                 } catch let error as InvalidRange {
                     throw error
                 } catch is CancellationError {
@@ -212,6 +213,7 @@ enum Downloader {
             throw lastError
         }
         let (data, response) = try await fetch(url, headers: media.requestHeaders(for: url), range: range, attempts: isProbe ? 1 : 3, timeout: isProbe ? 10 : 30, isSample: isSample, fileSize: fileSize)
+        if isFile, range == nil, response.statusCode != 200 { throw InvalidRange() }
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
         return (data, total, response.statusCode == 206)
     }
@@ -298,6 +300,7 @@ enum Downloader {
     }
 
     private static func probeAlternative(_ media: FoundMedia) async throws -> FoundMedia {
+        if media.fileLayout != nil || media.hlsSelection != nil { return media }
         var direct = media
         direct.fetcher = nil
         do {

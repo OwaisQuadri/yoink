@@ -12,7 +12,16 @@ final class FrameFetcher {
         const timer = setTimeout(abort, timeout);
         window.addEventListener(requestID, abort);
         try {
-            const response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal });
+            let response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal });
+            const isHiddenRange = isFile && isPrefixSample && response.status === 206 && !response.headers.has('content-range');
+            if (isHiddenRange) {
+                response.body?.cancel().catch(() => {});
+                response = await fetch(url, { headers: {}, signal: controller.signal });
+            }
+            if ((isHiddenRange || (isFile && !range)) && response.ok && response.status !== 200) {
+                controller.abort();
+                return { isInvalidRange: true };
+            }
             if (range && (response.status === 416 || (response.ok && response.status !== 206 && !(response.status === 200 && isPrefixSample)))) {
                 controller.abort();
                 return { isInvalidRange: true };
@@ -46,9 +55,6 @@ final class FrameFetcher {
                         bytes.set(chunk, count);
                         count += chunk.length;
                     }
-                } catch (error) {
-                    if (response.status === 206 && !controller.signal.aborted) return { isInvalidRange: true };
-                    throw error;
                 } finally {
                     await reader.cancel().catch(() => {});
                 }
@@ -78,13 +84,13 @@ final class FrameFetcher {
         self.frame = frame
     }
 
-    func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
+    func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isFile: Bool, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
         let requested = try range.map { try Downloader.RequestedRange($0, isSample: isSample, fileSize: fileSize) }
         let requestID = UUID().uuidString
         let arguments: [String: Any] = [
             "url": url.absoluteString, "range": requested?.header ?? "", "timeout": Int(timeout * 1000),
             "isPrefixSample": isSample && range?.lowerBound == 0, "requestID": requestID,
-            "rangeLength": range?.count ?? 0
+            "isFile": isFile, "rangeLength": range?.count ?? 0
         ]
         let gate = Gate()
         return try await withTaskCancellationHandler {

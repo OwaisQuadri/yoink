@@ -39,6 +39,58 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         XCTAssertEqual(offset, size)
     }
 
+    func testHiddenContentRangeRequiresBoundedWholeFileProbeAndNeverSuppliesPayloadBytes() async throws {
+        let (webView, source) = try await loadFrame("""
+            window.requests = [];
+            window.fetch = async (url, options) => {
+                const range = options.headers.Range;
+                window.requests.push(range || 'whole');
+                if (range || window.requests.length > 2) return new Response(new Uint8Array(16).fill(60), { status: 206 });
+                return new Response(new ReadableStream({
+                    start(controller) { controller.enqueue(new Uint8Array(16)); },
+                    pull(controller) { controller.error(new Error('Read beyond sample')); },
+                    cancel() { window.isCancelled = true; }
+                }, { highWaterMark: 0 }));
+            };
+            """)
+        let media = try await Downloader.probe(source)
+        XCTAssertEqual(media.fileLayout, .whole)
+        let isCancelled = try await webView.evaluateJavaScript("window.isCancelled")
+        XCTAssertEqual(isCancelled as? Bool, true)
+        do {
+            _ = try await Downloader.get(media, media.url)
+            XCTFail("Accepted a partial response as a whole file")
+        } catch is Downloader.InvalidRange {}
+        do {
+            _ = try await Downloader.get(media, media.url, range: 0..<16, fileSize: 64)
+            XCTFail("Accepted an unverified range")
+        } catch is Downloader.InvalidRange {}
+        do {
+            try await Downloader.probe(source)
+            XCTFail("Accepted a partial response to the non-range probe")
+        } catch is Downloader.InvalidRange {}
+        let requests = try await webView.evaluateJavaScript("window.requests")
+        XCTAssertEqual(requests as? [String], ["bytes=0-15", "whole", "whole", "bytes=0-15", "bytes=0-15", "whole"])
+    }
+
+    func testInterruptedRangeRetriesWithoutKeepingBytesFromFailedStream() async throws {
+        let (webView, media) = try await loadFrame("""
+            window.requests = [];
+            window.fetch = async (url, options) => {
+                window.requests.push(options.headers.Range);
+                const body = window.requests.length === 1 ? new ReadableStream({
+                    start(controller) { controller.enqueue(new Uint8Array([9, 9])); },
+                    pull(controller) { controller.error(new TypeError('Connection lost')); }
+                }, { highWaterMark: 0 }) : new Uint8Array([1, 2, 3, 4]);
+                return new Response(body, { status: 206, headers: { 'Content-Range': 'bytes 4-7/8' } });
+            };
+            """)
+        let result = try await Downloader.get(media, media.url, range: 4..<8, fileSize: 8)
+        XCTAssertEqual(result.data, Data([1, 2, 3, 4]))
+        let requests = try await webView.evaluateJavaScript("window.requests")
+        XCTAssertEqual(requests as? [String], ["bytes=4-7", "bytes=4-7"])
+    }
+
     func testFileProbeRejectsMalformedPartialResponsesBeforeCachingLayout() async throws {
         let (webView, media) = try await loadFrame("""
             window.fetch = async () => new Response(new Uint8Array(window.lengthInBytes), {

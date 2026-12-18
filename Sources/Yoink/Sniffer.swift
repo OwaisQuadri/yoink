@@ -21,6 +21,12 @@ struct FoundMedia {
     var hlsSelection: Downloader.HLSSelection?
     var alternatives: [FoundMedia] = []
 
+    mutating func replaceCookies(_ cookies: [HTTPCookie]) {
+        self.cookies = cookies
+        headers.removeValue(forKey: "Cookie")
+        headers = requestHeaders(for: url)
+    }
+
     func requestHeaders(for target: URL) -> [String: String] {
         var result = headers
         if cookies.isEmpty {
@@ -70,10 +76,17 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         let page: String
         let documentID: String
         let videoID: String
+        let videoSourceIndex: Int?
         let frame: WKFrameInfo
 
         func isSameVideo(as other: Candidate) -> Bool {
             !videoID.isEmpty && documentID == other.documentID && videoID == other.videoID
+        }
+
+        func isPreferred(over other: Candidate) -> Bool {
+            if score != other.score { return score > other.score }
+            guard isSameVideo(as: other), let videoSourceIndex else { return false }
+            return videoSourceIndex > (other.videoSourceIndex ?? -1)
         }
 
         var score: Int {
@@ -255,6 +268,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         var chosen = first
         var tried = Set<URL>()
         var validated: (owner: Candidate, media: FoundMedia)?
+        var displaced: [FoundMedia] = []
         repeat {
             tried.insert(chosen.url)
             let beforeProbe = candidates.count
@@ -264,24 +278,40 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             if chosen.videoID.isEmpty, let owner = candidates.dropFirst(start).first(where: {
                 $0.documentID == chosen.documentID && $0.url == chosen.url && !$0.videoID.isEmpty
             }) { chosen = owner }
-            if let media { validated = (chosen, media) }
-            let next = best(since: chosen.videoID.isEmpty ? beforeProbe : start, excluding: tried) { candidate in
-                if chosen.videoID.isEmpty {
-                    return candidate.documentID == chosen.documentID && (media != nil || !candidate.videoID.isEmpty)
-                }
-                return chosen.isSameVideo(as: candidate)
+            if let media {
+                if let validated, chosen.isSameVideo(as: validated.owner) { displaced.append(validated.media) }
+                validated = (chosen, media)
             }
-            guard let next, next.score > (validated?.owner.score ?? 0) else { break }
+            let next: Candidate?
+            if !chosen.videoID.isEmpty {
+                next = best(since: start) { candidate in
+                    chosen.isSameVideo(as: candidate) && (candidate.url == validated?.owner.url || !tried.contains(candidate.url))
+                }
+            } else if validated == nil {
+                next = best(since: start, excluding: tried) { $0.documentID == chosen.documentID && !$0.videoID.isEmpty }
+            } else {
+                next = best(since: beforeProbe, excluding: tried) { $0.documentID == chosen.documentID }
+            }
+            guard let next, next.url != validated?.owner.url else { break }
+            if let validated, !next.isPreferred(over: validated.owner) { break }
             chosen = next
         } while Date() < deadline
         guard var validated else { return nil }
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        try Task.checkCancellation()
+        validated.media.replaceCookies(cookies)
         let owner = validated.owner
         validated.media.subtitles = captions.filter {
             !owner.videoID.isEmpty && $0.documentID == owner.documentID && $0.videoID == owner.videoID
         }.map(\.track)
+        for var alternative in displaced.reversed() {
+            alternative.replaceCookies(cookies)
+            alternative.subtitles = validated.media.subtitles
+            validated.media.alternatives.append(alternative)
+        }
         let alternatives = candidates.dropFirst(start).filter { owner.isSameVideo(as: $0) && tried.insert($0.url).inserted }
         for candidate in alternatives.sorted(by: { $0.score > $1.score }) {
-            var alternative = makeMedia(candidate, cookies: validated.media.cookies)
+            var alternative = makeMedia(candidate, cookies: cookies)
             alternative.subtitles = validated.media.subtitles
             alternative.fetcher = FrameFetcher(webView: webView, frame: candidate.frame)
             validated.media.alternatives.append(alternative)
@@ -294,8 +324,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         if let page = URL(string: chosen.page), let scheme = page.scheme, let host = page.host {
             headers["Origin"] = "\(scheme)://\(host)"
         }
-        var media = FoundMedia(url: chosen.url, kind: chosen.kind, title: Self.cleanTitle(webView.title ?? ""), headers: headers, cookies: cookies)
-        media.headers = media.requestHeaders(for: chosen.url)
+        var media = FoundMedia(url: chosen.url, kind: chosen.kind, title: Self.cleanTitle(webView.title ?? ""), headers: headers)
+        media.replaceCookies(cookies)
         return media
     }
 
@@ -319,7 +349,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     private func best(since start: Int, excluding tried: Set<URL> = [], matching: (Candidate) -> Bool = { _ in true }) -> Candidate? {
         var best: Candidate?
         for candidate in candidates.dropFirst(start) where !tried.contains(candidate.url) && matching(candidate) {
-            if candidate.score > (best?.score ?? 0) { best = candidate }
+            if let best, !candidate.isPreferred(over: best) { continue }
+            best = candidate
         }
         return best
     }
@@ -348,7 +379,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         else if observation == "dash" || address.contains(".mpd") { kind = .dash }
         else { kind = .file }
         log.info("candidate \(text, privacy: .public)")
-        candidates.append(Candidate(url: url, kind: kind, page: body["page"] as? String ?? "", documentID: documentID, videoID: videoID, frame: message.frameInfo))
+        let videoSourceIndex = observation == "video" ? candidates.count : nil
+        candidates.append(Candidate(url: url, kind: kind, page: body["page"] as? String ?? "", documentID: documentID, videoID: videoID, videoSourceIndex: videoSourceIndex, frame: message.frameInfo))
         if !videoID.isEmpty || kind == .hls { updates?.yield(()) }
     }
 

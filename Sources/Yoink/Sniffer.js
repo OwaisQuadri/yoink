@@ -5,7 +5,7 @@
   const seen = new Set();
   const documentID = `${Date.now()}-${Math.random()}`;
   const videoIDs = new WeakMap();
-  const nativePlay = HTMLMediaElement.prototype.play;
+  const lastVideoSource = new WeakMap();
   const started = new WeakSet();
   let nextVideoID = 0;
   const changes = new MutationObserver(() => observeVideos());
@@ -21,8 +21,7 @@
     try { url = new URL(String(raw), location.href).href; } catch { return; }
     const key = `${kind}:${videoID || ''}:${url}`;
     if (!/^https?:/.test(url) || seen.has(key)) return;
-    seen.add(key);
-    if (kind === 'source') seen.add(`video:${videoID}:${url}`);
+    if (kind !== 'video') seen.add(key);
     if (kind === 'video' || kind === 'source') seen.add(`net::${url}`);
     window.webkit.messageHandlers.yoink.postMessage({ url, kind, documentID, videoID: videoID || '', language: language || '', page: location.href, title: document.title });
   };
@@ -59,11 +58,17 @@
     document.querySelectorAll('video track[kind="subtitles"], video track[kind="captions"]').forEach((track) => {
       if (track.src) send(track.src, 'subtitle', track.srclang, ownerID(track.closest('video')));
     });
-    document.querySelectorAll('video, video source').forEach((element) => {
-      const video = element.tagName === 'VIDEO' ? element : element.closest('video');
+    document.querySelectorAll('video').forEach((video) => {
       const videoID = ownerID(video);
-      if (element.src) send(element.src, element === video ? 'video' : 'source', '', videoID);
-      if (element.currentSrc) send(element.currentSrc, 'video', '', videoID);
+      const sources = video.querySelectorAll('source[src]');
+      const src = video.src || (sources.length ? '' : video.currentSrc);
+      if (lastVideoSource.get(video) !== src) {
+        lastVideoSource.set(video, src);
+        if (src) send(src, 'video', '', videoID);
+      }
+      for (const source of sources) {
+        if (source.src) send(source.src, 'source', '', videoID);
+      }
     });
   };
   let attempts = 0;
@@ -71,17 +76,22 @@
     observeVideos();
     for (const entry of performance.getEntriesByType('resource')) check(entry.name);
     document.querySelectorAll('video').forEach((video) => {
-      if (started.has(video) || !video.paused) return;
+      if (started.has(video) && video.paused) return;
+      if (video.src || video.querySelector('source[src]') || !video.paused) started.add(video);
       video.muted = true;
-      if (video.src || video.querySelector('source[src]')) {
+      video.preload = 'none';
+      const stop = () => {
+        video.removeEventListener('playing', onPlaying);
+        video.pause();
+      };
+      const onPlaying = () => {
         started.add(video);
-        if (video.preload === 'none' && video.play === nativePlay) {
-          video.dispatchEvent(new Event('play'));
-          return;
-        }
-        video.addEventListener('play', () => video.pause(), { once: true });
-      }
-      video.play()?.catch(() => {});
+        clearTimeout(timeout);
+        setTimeout(stop, 0);
+      };
+      const timeout = setTimeout(stop, 250);
+      video.addEventListener('playing', onPlaying, { once: true });
+      if (video.paused) video.play()?.catch(() => {});
     });
     if (attempts++ % 3 !== 0 || attempts > 30) return;
     for (const selector of playSelectors) document.querySelector(selector)?.click();
