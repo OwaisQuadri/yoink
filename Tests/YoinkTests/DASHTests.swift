@@ -6,14 +6,17 @@ import WebKit
 @testable import Yoink
 
 struct DASHTests {
-    @Test(arguments: ["public", "stream", "analytics", "rangeRefused", "hlsRangeRefused", "streamSharedPort", "preview", "login",
+    @Test(arguments: ["public", "stream", "analytics", "rangeRefused", "hlsRangeRefused", "lateNative", "lateFrame", "preview", "login",
+                      "streamSharedPort", "unhintedSharedPort", "hlsSharedPort", "streamMatchingPort",
                       "redirect", "matchingRedirect", "loginRedirect", "grantRedirect", "matchingPort", "previewPort", "sharedPortCookie", "entity"])
     func probeRequiresTheSamePublicManifest(_ name: String) async throws {
-        let requests = OSAllocatedUnfairLock(initialState: Set<String>())
+        let requests = OSAllocatedUnfairLock(initialState: [String]())
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
-        let isSecondPort = ["matchingPort", "previewPort", "sharedPortCookie", "streamSharedPort"].contains(name)
-        let isStream = ["stream", "analytics", "rangeRefused", "hlsRangeRefused", "streamSharedPort"].contains(name)
+        let isSharedStream = ["streamSharedPort", "unhintedSharedPort", "hlsSharedPort"].contains(name)
+        let isLateReport = name == "lateNative" || name == "lateFrame"
+        let isSecondPort = isSharedStream || ["matchingPort", "previewPort", "sharedPortCookie", "streamMatchingPort"].contains(name)
+        let isStream = isSharedStream || isLateReport || ["stream", "analytics", "rangeRefused", "hlsRangeRefused", "streamMatchingPort"].contains(name)
         let isHLS = name == "hlsRangeRefused"
         let fallback = name == "grantRedirect" ? try await MediaCommand.run(Downloader.ffmpegURL, [
             "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
@@ -30,25 +33,36 @@ struct DASHTests {
                         if request.count < 8192 { receive(request) } else { connection.cancel() }
                         return
                     }
+                    if isLateReport && headers.hasPrefix("get /watch/player ") {
+                        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(Self.player.utf8.count)\r\nConnection: close\r\n\r\n\(Self.player)"
+                        connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                        return
+                    }
                     if let fallback, headers.hasPrefix("get /fallback.mkv ") {
-                        requests.withLock { _ = $0.insert("fallback") }
+                        requests.withLock { $0.append("fallback") }
                         let response = "HTTP/1.1 200 OK\r\nContent-Length: \(fallback.count)\r\nConnection: close\r\n\r\n"
                         connection.send(content: Data(response.utf8) + fallback, completion: .contentProcessed { _ in connection.cancel() })
                         return
                     }
                     if name == "public" && (!headers.contains("\r\nreferer: https://player.example/watch\r\n") || headers.contains("private-fragment")) {
-                        requests.withLock { _ = $0.insert("invalid-referrer") }
+                        requests.withLock { $0.append("invalid-referrer") }
                     }
                     let isSignedIn = headers.contains("\r\ncookie: fixture=1\r\n")
                     let isRedirected = headers.hasPrefix("get /outside/episode.mpd ")
                     let isDestinationCookie = headers.contains("\r\ncookie: destination=1\r\n")
                     let access = headers.contains("\r\nrange: bytes=0-15\r\n") ? "prefix" : (isSignedIn ? "browser" : "public")
-                    let outside = isDestinationCookie ? "destination" : (headers.contains("\r\ncookie:") ? "outside-cookie" : "outside-public")
-                    requests.withLock { _ = $0.insert(isRedirected ? outside : access) }
+                    let isPlainRetry = requests.withLock {
+                        let isRetry = name == "lateNative" && access == "browser" && $0.last == "prefix"
+                        $0.append(isRedirected ? headers : access)
+                        return isRetry
+                    }
 
                     var status = "200 OK"
                     var body = Self.manifest("episode")
-                    if (name == "rangeRefused" || isHLS) && access == "prefix" {
+                    if isLateReport && access == "prefix" && (!isSignedIn || name == "lateFrame") {
+                        status = "403 Forbidden"
+                        body = ""
+                    } else if (name == "rangeRefused" || isHLS || isLateReport) && access == "prefix" {
                         status = "416 Range Not Satisfiable"
                         body = ""
                     } else if name == "analytics" && access == "prefix" {
@@ -79,7 +93,7 @@ struct DASHTests {
                         body = ""
                     }
                     let type = isHLS ? "application/vnd.apple.mpegurl" : "application/dash+xml"
-                    let response = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n\(body)"
+                    let response = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n\(isPlainRetry ? String(body.prefix(16)) : body)"
                     connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
                 }
             }
@@ -100,11 +114,18 @@ struct DASHTests {
         let port = try await Self.start(listener)
         let address = isStream ? "stream" : "\(name).mpd"
         let url = try #require(URL(string: "http://localhost:\(port)/watch/\(address)"))
-        let path = name == "sharedPortCookie" || name == "streamSharedPort" ? "/" : "/watch/"
+        if isLateReport {
+            try await Self.checkLateReport(url, isNative: name == "lateNative")
+            let seen = requests.withLock { $0 }
+            #expect(seen == (name == "lateNative" ? ["prefix", "prefix", "browser", "public", "browser", "prefix"] : ["prefix", "prefix"]))
+            return
+        }
+        let path = name == "sharedPortCookie" || isSharedStream ? "/" : "/watch/"
         let cookie = try #require(HTTPCookie(properties: [.domain: "localhost", .path: path, .name: "fixture", .value: "1"]))
         let headers = name == "public" ? ["Referer": "https://player.example/watch#access_token=private-fragment"] : [:]
         var media = FoundMedia(url: url, kind: isStream ? .file : .dash, title: "Episode", headers: headers)
-        if isStream && name != "stream" { media.formatHint = isHLS ? .hls : .dash }
+        if isHLS || name == "hlsSharedPort" { media.formatHint = .hls }
+        if ["analytics", "rangeRefused", "streamSharedPort"].contains(name) { media.formatHint = .dash }
         if isSecondPort {
             let destinationCookie = try #require(HTTPCookie(properties: [.domain: "localhost", .path: "/outside/", .name: "destination", .value: "1"]))
             media.replaceCookies([cookie, destinationCookie])
@@ -117,7 +138,7 @@ struct DASHTests {
             let result = try await Downloader.probe(media)
             #expect(result.kind == .hls)
             #expect(result.hlsSelection?.video.segments.first?.url.lastPathComponent == "part.ts")
-        } else if ["public", "stream", "analytics", "rangeRefused", "matchingRedirect", "matchingPort"].contains(name) {
+        } else if ["public", "stream", "analytics", "rangeRefused", "matchingRedirect", "matchingPort", "streamMatchingPort"].contains(name) {
             let result = try await Downloader.probe(media)
             #expect(result.url == url)
             #expect(result.kind == .dash)
@@ -138,16 +159,79 @@ struct DASHTests {
         }
         let seen = requests.withLock { $0 }
         if isStream { #expect(seen.contains("prefix")) }
-        if name == "streamSharedPort" {
+        if isSharedStream {
             #expect(seen == ["prefix"])
         } else {
             if name != "login" { #expect(seen.contains("browser")) }
             if name != "redirect" && !isHLS { #expect(seen.contains("public")) }
         }
-        if ["matchingRedirect", "loginRedirect", "matchingPort", "previewPort"].contains(name) { #expect(seen.contains("outside-public")) }
-        #expect(seen.contains("destination") == (name == "matchingPort" || name == "previewPort"))
-        #expect(!seen.contains("outside-cookie"))
+        let cookies = seen.filter { $0.hasPrefix("get /outside/") }.map { headers in
+            headers.components(separatedBy: "\r\n").filter { $0.hasPrefix("cookie:") }.joined(separator: ", ")
+        }
+        if name == "streamMatchingPort" {
+            #expect(cookies == ["", "", "cookie: destination=1"])
+        } else if name == "matchingPort" || name == "previewPort" {
+            #expect(cookies == ["", "cookie: destination=1"])
+        } else {
+            if name == "matchingRedirect" || name == "loginRedirect" { #expect(!cookies.isEmpty) }
+            #expect(cookies.allSatisfy { $0.isEmpty })
+        }
         #expect(!seen.contains("invalid-referrer"))
+    }
+
+    private static let player = #"""
+        <video preload="none" src="stream"></video>
+        <script>
+        const video = document.querySelector('video');
+        video.play = async () => {};
+        const invalidate = window.__yoinkAccessChanged;
+        window.__yoinkAccessChanged = urls => {
+            invalidate(urls);
+            if (urls.includes(video.src)) window.releaseHeaders();
+        };
+        const playlist = '#EXTM3U\n#EXTINF:1,\npart.ts\n#EXT-X-ENDLIST';
+        window.requests = [];
+        window.respond = async (url, options) => {
+            if (!options) {
+                await new Promise(resolve => window.releaseHeaders = resolve);
+                window.requests.push('headers');
+                return new Response('', { headers: { 'Content-Type': 'application/dash+xml' } });
+            }
+            if (url.endsWith('part.ts')) return new Response('ts');
+            window.requests.push(`${options.headers.Range || 'plain'}:${options.redirect}`);
+            if (window.requests.length === 1) {
+                document.cookie = 'fixture=1; Path=/watch/';
+                void fetch(url);
+                return new Response(null, { status: 403 });
+            }
+            if (options.headers.Range) return new Response(null, { status: 416 });
+            if (window.requests.includes('cancel')) return new Response(playlist);
+            return new Response(new ReadableStream({
+                start(controller) { controller.enqueue(new TextEncoder().encode(playlist.slice(0, 16))); },
+                cancel() { window.requests.push('cancel'); }
+            }));
+        };
+        </script>
+        """#
+
+    @MainActor private static func checkLateReport(_ url: URL, isNative: Bool) async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        let controller = sniffer.webView.configuration.userContentController
+        let script = try #require(controller.userScripts.first)
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(source: "window.fetch = (...args) => window.respond(...args);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        controller.addUserScript(script)
+        let result = try await sniffer.find(url.deletingLastPathComponent().appendingPathComponent("player"))
+        #expect(result.url == url)
+        #expect(result.headers["Cookie"] == "fixture=1")
+        #expect(result.kind == (isNative ? .dash : .hls))
+        let requests = try await sniffer.webView.evaluateJavaScript("window.requests")
+        let retry = ["bytes=0-15:error", "plain:error", "cancel", "plain:follow"]
+        #expect(requests as? [String] == ["bytes=0-15:error", "headers"] + (isNative ? [] : retry))
+        await #expect(throws: Downloader.InvalidRange.self) {
+            _ = try await Downloader.get(result, url, range: 0..<16)
+        }
     }
 
     @MainActor @Test func frameRechecksARefusedDASHPrefixWithoutFollowingRedirects() async throws {
@@ -177,16 +261,29 @@ struct DASHTests {
     }
 
     @Test func crossHostRedirectComparesOnlyTheDestinationsOwnCookie() async throws {
-        defer { ManifestProtocol.requests.withLock { $0.removeAll() } }
-        for name in ["preview", "shared", "downgrade", "matching"] {
+        try #require(URLProtocol.registerClass(ManifestProtocol.self))
+        defer {
+            URLProtocol.unregisterClass(ManifestProtocol.self)
             ManifestProtocol.requests.withLock { $0.removeAll() }
-            let url = try #require(URL(string: "https://player.dash.invalid/watch/\(name).mpd"))
-            let source = try #require(HTTPCookie(properties: [.domain: "player.dash.invalid", .path: "/", .name: "source", .value: "1", .secure: "TRUE"]))
+        }
+        for name in ["preview", "shared", "downgrade", "matching", "stream", "streamShared", "streamHLS"] {
+            ManifestProtocol.requests.withLock { $0.removeAll() }
+            let isStream = name.hasPrefix("stream")
+            let isShared = isStream && name != "stream"
+            let address = isStream ? name : "\(name).mpd"
+            let url = try #require(URL(string: "https://player.dash.invalid/watch/\(address)"))
+            let source = try #require(HTTPCookie(properties: [.domain: isShared ? ".dash.invalid" : "player.dash.invalid", .path: "/", .name: "source", .value: "1", .secure: "TRUE"]))
             let domain = name == "shared" ? ".dash.invalid" : "cdn.dash.invalid"
             let destination = try #require(HTTPCookie(properties: [.domain: domain, .path: "/media/", .name: "destination", .value: "1", .secure: "TRUE"]))
-            var media = FoundMedia(url: url, kind: .dash, title: "Episode", headers: [:])
+            var media = FoundMedia(url: url, kind: isStream ? .file : .dash, title: "Episode", headers: [:])
+            if name == "streamHLS" { media.formatHint = .hls }
             media.replaceCookies([source, destination])
-            if name == "matching" {
+            if isShared {
+                await #expect(throws: (any Error).self) { _ = try await Downloader.probe(media) }
+            } else if isStream {
+                let result = try await Downloader.probe(media)
+                #expect(result.kind == .file)
+            } else if name == "matching" {
                 _ = try await DASHAccess.verified(for: media, protocolClasses: [ManifestProtocol.self])
             } else {
                 await #expect(throws: YoinkError.self) {
@@ -198,7 +295,11 @@ struct DASHTests {
             #expect(!sourceRequests.isEmpty)
             #expect(sourceRequests.compactMap { $0.value(forHTTPHeaderField: "Cookie") }.allSatisfy { $0 == "source=1" })
             let cookies = requests.filter { $0.url?.host == "cdn.dash.invalid" }.map { $0.value(forHTTPHeaderField: "Cookie") ?? "" }
-            if name == "matching" || name == "preview" {
+            if isStream {
+                #expect(sourceRequests.first?.value(forHTTPHeaderField: "Cookie") == "source=1")
+                #expect(sourceRequests.first?.value(forHTTPHeaderField: "Range") == "bytes=0-15")
+                #expect(cookies == (isShared ? [] : [""]))
+            } else if name == "matching" || name == "preview" {
                 #expect(Set(cookies) == ["", "destination=1"])
             } else {
                 #expect(cookies.allSatisfy { $0.isEmpty })
@@ -229,8 +330,14 @@ struct DASHTests {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
                 return
             }
+            if url.pathExtension.isEmpty, let location = fields["Location"], let target = URL(string: location) {
+                client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+                return
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            if !isSource {
+            if url.lastPathComponent == "stream" {
+                client?.urlProtocol(self, didLoad: Data(repeating: 0x42, count: 16))
+            } else if !isSource {
                 let isPreview = url.lastPathComponent == "preview.mpd" && request.value(forHTTPHeaderField: "Cookie") == nil
                 client?.urlProtocol(self, didLoad: Data(DASHTests.manifest(isPreview ? "preview" : "episode").utf8))
             }

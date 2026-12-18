@@ -14,6 +14,8 @@ struct MediaInventory: Decodable {
     let streams: [Stream]
     let format: Format
 
+    var firstAudio: Stream? { streams.first { $0.codec_type == "audio" } }
+
     static func isHTTPURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               url.host?.isEmpty == false, url.user == nil, url.password == nil else { return false }
@@ -98,7 +100,7 @@ enum SubtitlePipeline {
             ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("vendor/whisper/whisper-cli")
     }
 
-    static func extractSources(input: String, headers: [String: String], work: URL) async throws -> [SubtitleTrack] {
+    static func extractSources(input: String, headers: [String: String], work: URL) async throws -> (tracks: [SubtitleTrack], inventory: MediaInventory) {
         let inventory = try await MediaInventory.read(input, headers: headers)
         var tracks: [SubtitleTrack] = []
         for stream in inventory.streams where stream.codec_type == "subtitle" {
@@ -118,7 +120,7 @@ enum SubtitlePipeline {
             }
             tracks.append(track)
         }
-        return tracks
+        return (tracks, inventory)
     }
 
     static func complete(
@@ -134,9 +136,9 @@ enum SubtitlePipeline {
         var notices: [String] = []
         await onUpdate(.inspecting, tracks)
         do {
-            tracks += try await extractSources(input: video.path, headers: [:], work: work)
-            let inventory = try await MediaInventory.read(video)
-            let audio = inventory.streams.first(where: { $0.codec_type == "audio" })
+            let (embeddedTracks, inventory) = try await extractSources(input: video.path, headers: [:], work: work)
+            tracks += embeddedTracks
+            let audio = inventory.firstAudio
             let metadataLanguage = SubtitleLanguage.canonical(audio?.tags?["language"])
             if SubtitleLanguage.isIdentified(metadataLanguage) {
                 language = metadataLanguage

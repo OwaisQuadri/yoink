@@ -184,6 +184,7 @@ struct SnifferSourceTests {
     @Test func delayedHLSReportOverridesTheFailedDASHHintAtTheSameAddress() async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
+        sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
         let media = try await find(in: """
             <video preload="none" src="preview.mp4"></video>
             <script>
@@ -196,14 +197,25 @@ struct SnifferSourceTests {
                 request.getResponseHeader = () => 'application/vnd.apple.mpegurl';
                 request.dispatchEvent(new Event('load'));
             };
-            window.fetch = async url => {
+            let isAuthorized = false;
+            window.fetch = async (url, options) => {
                 if (url.endsWith('preview.mp4')) window.previewProbed();
-                if (url.endsWith('episode.mpd')) return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+                if (url.endsWith('preview.ts')) {
+                    await window.webkit.messageHandlers.setCookie.postMessage('/episode.mpd');
+                    isAuthorized = true;
+                }
+                if (url.endsWith('episode.mpd')) {
+                    if (isAuthorized) window.firstEpisodeRange ??= options.headers.Range ?? 'unbounded';
+                    const segment = isAuthorized ? 'episode.ts' : 'preview.ts';
+                    return new Response(`#EXTM3U\\n#EXTINF:1,\\n${segment}\\n#EXT-X-ENDLIST`);
+                }
                 return new Response(new Uint8Array(16));
             };
             </script>
             """, using: sniffer)
 
+        let range = try await sniffer.webView.evaluateJavaScript("window.firstEpisodeRange")
+        #expect(range as? String == "bytes=0-15")
         #expect(media.url.path == "/episode.mpd")
         #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
     }

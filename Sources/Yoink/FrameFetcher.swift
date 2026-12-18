@@ -17,10 +17,10 @@ final class FrameFetcher {
         const timer = setTimeout(abort, timeout);
         window.addEventListener(requestID, abort);
         try {
-            const options = { signal: controller.signal, yoinkProbe: true, redirect: isDASHProbe ? 'error' : 'follow' };
+            const options = { signal: controller.signal, yoinkProbe: true, redirect: isSourcePrefix ? 'error' : 'follow' };
             let response = await fetch(url, { ...options, headers: range ? { Range: range } : {} });
             recordResponse(response);
-            const isPlainRetry = isPrefixSample && ((response.status === 206 && !response.headers.has('content-range')) || (isManifestProbe && response.status === 416));
+            const isPlainRetry = (isPrefixSample && response.status === 206 && !response.headers.has('content-range')) || (isSourcePrefix && response.status === 416);
             if (isPlainRetry) {
                 response.body?.cancel().catch(() => {});
                 response = await fetch(url, { ...options, headers: {} });
@@ -106,18 +106,17 @@ final class FrameFetcher {
     }
 
     func fetch(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool = false, fileSize: Int? = nil) async throws -> (data: Data, total: Int?, isPartial: Bool) {
-        let result = try await fetchResponse(url, range: range, timeout: timeout, isSample: isSample, fileSize: fileSize) { _ in }
+        let requested = try range.map { try Downloader.RequestedRange($0, purpose: isSample ? .sample : .payload, fileSize: fileSize) }
+        let result = try await fetchResponse(url, requested: requested, timeout: timeout) { _ in }
         return (result.data, result.total, result.isPartial)
     }
 
-    func fetchResponse(_ url: URL, range: Range<Int>?, timeout: TimeInterval, isSample: Bool, fileSize: Int?, formatHint: FoundMedia.Kind? = nil, onRedirect: @escaping @Sendable (URL) -> Void) async throws -> Downloader.Response {
-        let requested = try range.map { try Downloader.RequestedRange($0, isSample: isSample, fileSize: fileSize) }
+    func fetchResponse(_ url: URL, requested: Downloader.RequestedRange?, timeout: TimeInterval, onRedirect: @escaping @Sendable (URL) -> Void) async throws -> Downloader.Response {
         let requestID = UUID().uuidString
         let arguments: [String: Any] = [
             "url": url.absoluteString, "range": requested?.header ?? "", "timeout": Int(timeout * 1000),
-            "isPrefixSample": isSample && range?.lowerBound == 0, "requestID": requestID,
-            "isManifestProbe": formatHint == .hls || formatHint == .dash, "isDASHProbe": formatHint == .dash,
-            "rangeLength": range?.count ?? 0
+            "isPrefixSample": requested?.isSample == true && requested?.range.lowerBound == 0, "requestID": requestID,
+            "isSourcePrefix": requested?.purpose == .sourcePrefix, "rangeLength": requested?.range.count ?? 0
         ]
         let gate = Gate()
         return try await withTaskCancellationHandler {

@@ -2,7 +2,32 @@ import Foundation
 import Testing
 @testable import Yoink
 
+@Suite(.serialized)
 struct CoverArtTests {
+    @Test func originalSpanishCaptionsSurviveMP4StagingWithTwoLetterAudioLanguage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-captions-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let caption = directory.appendingPathComponent("source.srt")
+        let video = directory.appendingPathComponent("source.mkv")
+        let output = directory.appendingPathComponent("saved.mp4")
+        try "1\n00:00:00,200 --> 00:00:00,800\nHola\n".write(to: caption, atomically: true, encoding: .utf8)
+        _ = try await MediaCommand.run(Downloader.ffmpegURL, [
+            "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=1", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=1", "-i", caption.path,
+            "-c:v", "mpeg4", "-c:a", "alac", "-c:s", "srt", "-metadata:s:a:0", "language=es", "-metadata:s:s:0", "language=spa", video.path
+        ])
+
+        try #require(URLProtocol.registerClass(CoverArtProtocol.self))
+        defer { URLProtocol.unregisterClass(CoverArtProtocol.self) }
+        let base = try #require(URL(string: "https://cover-art.invalid"))
+        let media = FoundMedia(url: base.appendingPathComponent(video.path), kind: .file, title: "Fixture", headers: [:], fileLayout: .whole)
+        let warning = try await Downloader.save(media, to: output, subtitleChoice: .init(languages: .original, isGenerationEnabled: false), onAcquired: {}, onSubtitles: { _, _ in }, onProgress: { _ in })
+        #expect(warning == nil)
+        let captions = try await MediaCommand.run(Downloader.ffmpegURL, ["-v", "error", "-i", output.path, "-map", "0:s:m:language:spa", "-f", "srt", "-"])
+        let cues = try WebCaptions.cues(String(decoding: captions, as: UTF8.self), videoStart: 0, segmentStart: 0)
+        #expect(cues == [SubtitleCue(start: 200, end: 800, text: "Hola")])
+    }
+
     @Test func coverArtEmptyVideoAndIncompatibleStreamsFallBackToMP4CompatibleSibling() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-cover-art-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
