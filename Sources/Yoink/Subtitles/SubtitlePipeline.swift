@@ -15,7 +15,16 @@ struct MediaInventory: Decodable {
     let format: Format
 
     static func headerArguments(_ headers: [String: String]) -> [String] {
-        headers.isEmpty ? [] : ["-user_agent", Sniffer.userAgent, "-headers", headers.map { "\($0.key): \($0.value)\r\n" }.joined()]
+        var fields = ""
+        for name in ["Origin", "Referer"] {
+            guard let value = headers[name], !value.contains(where: \.isNewline) else { continue }
+            fields += "\(name): \(value)\r\n"
+        }
+        return fields.isEmpty ? [] : ["-user_agent", Sniffer.userAgent, "-headers", fields]
+    }
+
+    static func probeArguments(_ input: String, headers: [String: String]) -> [String] {
+        ["-v", "error"] + headerArguments(headers) + ["-show_streams", "-show_format", "-of", "json", input]
     }
 
     static func read(_ url: URL) async throws -> MediaInventory {
@@ -23,7 +32,7 @@ struct MediaInventory: Decodable {
     }
 
     static func read(_ input: String, headers: [String: String]) async throws -> MediaInventory {
-        let data = try await MediaCommand.run(MediaCommand.tool("ffprobe"), ["-v", "error"] + headerArguments(headers) + ["-show_streams", "-show_format", "-of", "json", input])
+        let data = try await MediaCommand.run(MediaCommand.tool("ffprobe"), probeArguments(input, headers: headers))
         return try JSONDecoder().decode(Self.self, from: data)
     }
 }

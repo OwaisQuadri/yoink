@@ -358,11 +358,12 @@ enum Downloader {
         case .dash:
             inputs = [media.url.absoluteString]
         }
+        let headers = media.kind == .dash ? media.headers : [:]
         var sourceTracks: [SubtitleTrack] = []
         if !subtitleChoice.languages.isEmpty {
             for input in inputs {
                 do {
-                    sourceTracks += try await SubtitlePipeline.extractSources(input: input, headers: media.kind == .dash ? media.headers : [:], work: work)
+                    sourceTracks += try await SubtitlePipeline.extractSources(input: input, headers: headers, work: work)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -371,7 +372,7 @@ enum Downloader {
             }
         }
         let staged = work.appendingPathComponent("video.mkv")
-        try await remux(inputs, audioInput: inputs.count > 1 ? 1 : 0, headers: media.kind == .dash ? media.headers : [:], to: staged)
+        _ = try await MediaCommand.run(ffmpegURL, remuxArguments(inputs, headers: headers, to: staged))
         let stagedInventory = try await MediaInventory.read(staged)
         guard let video = stagedInventory.streams.first(where: { $0.codec_type == "video" }) else { throw YoinkError.noVideo }
         guard !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
@@ -544,16 +545,14 @@ enum Downloader {
         return timeline
     }
 
-    private static func remux(_ inputs: [String], audioInput: Int, headers: [String: String], to output: URL) async throws {
+    static func remuxArguments(_ inputs: [String], headers: [String: String], to output: URL) -> [String] {
         var arguments = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
         for input in inputs {
-            if !headers.isEmpty {
-                arguments += ["-user_agent", Sniffer.userAgent, "-headers", headers.map { "\($0.key): \($0.value)\r\n" }.joined()]
-            }
-            arguments += ["-i", input]
+            arguments += MediaInventory.headerArguments(headers) + ["-i", input]
         }
+        let audioInput = inputs.count > 1 ? 1 : 0
         arguments += ["-map", "0:V:0", "-map", "\(audioInput):a:0?"]
         arguments += ["-c", "copy", "-f", "matroska", output.path]
-        _ = try await MediaCommand.run(ffmpegURL, arguments)
+        return arguments
     }
 }

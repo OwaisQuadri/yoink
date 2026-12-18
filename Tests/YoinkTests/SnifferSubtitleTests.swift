@@ -1,6 +1,23 @@
+import Testing
 import WebKit
 import XCTest
 @testable import Yoink
+
+@Test func dashProbeAndRemuxDoNotForwardBrowserCredentials() {
+    let input = "https://video.example/movie.mpd"
+    let headers = [
+        "Origin": "https://player.example", "Referer": "https://player.example/watch",
+        "Cookie": "session=private", "Authorization": "Bearer private"
+    ]
+    let probe = MediaInventory.probeArguments(input, headers: headers)
+    let remux = Downloader.remuxArguments([input], headers: headers, to: URL(fileURLWithPath: "/video.mkv"))
+    for arguments in [probe, remux] {
+        #expect(arguments.contains("Origin: https://player.example\r\nReferer: https://player.example/watch\r\n"))
+        #expect(!arguments.contains("-cookies"))
+        #expect(!arguments.contains { $0.contains("private") })
+    }
+    #expect(MediaInventory.headerArguments(["Referer": "https://player.example/\r\nCookie: session=private"]).isEmpty)
+}
 
 @MainActor
 final class SnifferSubtitleTests: XCTestCase {
