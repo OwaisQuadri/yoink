@@ -18,6 +18,7 @@ struct FoundMedia {
     var subtitles: [RemoteSubtitle] = []
     var cookies: [HTTPCookie] = []
     var fileLayout: Downloader.FileLayout?
+    var hlsSelection: Downloader.HLSSelection?
 
     func requestHeaders(for target: URL) -> [String: String] {
         var result = headers
