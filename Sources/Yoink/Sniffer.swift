@@ -21,10 +21,40 @@ struct FoundMedia {
     var hlsSelection: Downloader.HLSSelection?
     var alternatives: [FoundMedia] = []
 
-    mutating func replaceCookies(_ cookies: [HTTPCookie]) {
+    private struct CookieSnapshot: Hashable {
+        let domain: String
+        let path: String
+        let name: String
+        let value: String
+        let isSecure: Bool
+        let ports: [NSNumber]?
+        let expires: Date?
+
+        init(_ cookie: HTTPCookie) {
+            domain = cookie.domain
+            path = cookie.path
+            name = cookie.name
+            value = cookie.value
+            isSecure = cookie.isSecure
+            ports = cookie.portList
+            expires = cookie.expiresDate
+        }
+    }
+
+    @discardableResult
+    mutating func replaceCookies(_ cookies: [HTTPCookie]) -> Bool {
+        let previousHeader = headers["Cookie"]
+        let previousCookies = self.cookies
         self.cookies = cookies
         headers.removeValue(forKey: "Cookie")
         headers = requestHeaders(for: url)
+        let isHeaderChanged = headers["Cookie"] != previousHeader
+        if isHeaderChanged { fileLayout = nil }
+        if kind == .hls, isHeaderChanged || Set(previousCookies.map(CookieSnapshot.init)) != Set(cookies.map(CookieSnapshot.init)) {
+            hlsSelection = nil
+            return true
+        }
+        return isHeaderChanged
     }
 
     func requestHeaders(for target: URL) -> [String: String] {
@@ -111,8 +141,13 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     private var updates: AsyncStream<Void>.Continuation?
     private var startSite = ""
 
-    override init() {
+    override convenience init() {
+        self.init(dataStore: .default())
+    }
+
+    init(dataStore: WKWebsiteDataStore) {
         let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = dataStore
         configuration.mediaTypesRequiringUserActionForPlayback = []
         #if YOINK_APP_BUNDLE
         let scriptURL = Bundle.main.url(forResource: "Sniffer", withExtension: "js")!
@@ -282,7 +317,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         var chosen = first
         var tried = Set<URL>()
         var validated: (owner: Candidate, media: FoundMedia)?
-        var displaced: [FoundMedia] = []
+        var displaced: [URL: FoundMedia] = [:]
         repeat {
             tried.insert(chosen.url)
             let beforeProbe = candidates.count
@@ -300,15 +335,14 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             }
             try Task.checkCancellation()
             if media == nil, Date() < deadline {
-                let previousCookie = request.headers["Cookie"]
-                request.replaceCookies(await cookieStore.allCookies())
+                let isAuthorizationChanged = request.replaceCookies(await cookieStore.allCookies())
                 try Task.checkCancellation()
-                if request.headers["Cookie"] != previousCookie {
+                if isAuthorizationChanged {
                     media = try await probe(chosen, request: request)
                 }
             }
             if let media {
-                if let validated, chosen.isSameVideo(as: validated.owner) { displaced.append(validated.media) }
+                if let validated, chosen.isSameVideo(as: validated.owner) { displaced[validated.owner.url] = validated.media }
                 validated = (chosen, media)
             }
             let next: Candidate?
@@ -317,7 +351,9 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                     chosen.isSameVideo(as: candidate) && (candidate.url == validated?.owner.url || !tried.contains(candidate.url))
                 }
             } else if validated == nil {
-                next = best(since: start, excluding: tried) { $0.documentID == chosen.documentID && !$0.videoID.isEmpty }
+                next = best(since: start, excluding: tried) {
+                    $0.documentID == chosen.documentID && (!$0.videoID.isEmpty || $0.kind != .file)
+                }
             } else {
                 next = best(since: beforeProbe, excluding: tried) { $0.documentID == chosen.documentID }
             }
@@ -333,16 +369,18 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         validated.media.subtitles = captions.filter {
             !owner.videoID.isEmpty && $0.documentID == owner.documentID && $0.videoID == owner.videoID
         }.map(\.track)
-        for var alternative in displaced.reversed() {
-            alternative.replaceCookies(cookies)
+        tried.subtract(displaced.keys)
+        let alternatives = candidates.dropFirst(start).filter { owner.isSameVideo(as: $0) }
+        for candidate in alternatives.sorted(by: { $0.isPreferred(over: $1) }) where tried.insert(candidate.url).inserted {
+            var alternative: FoundMedia
+            if let previous = displaced[candidate.url] {
+                alternative = previous
+                alternative.replaceCookies(cookies)
+            } else {
+                alternative = makeMedia(candidate, cookies: cookies)
+                alternative.fetcher = FrameFetcher(webView: webView, frame: candidate.frame)
+            }
             alternative.subtitles = validated.media.subtitles
-            validated.media.alternatives.append(alternative)
-        }
-        let alternatives = candidates.dropFirst(start).filter { owner.isSameVideo(as: $0) && tried.insert($0.url).inserted }
-        for candidate in alternatives.sorted(by: { $0.score > $1.score }) {
-            var alternative = makeMedia(candidate, cookies: cookies)
-            alternative.subtitles = validated.media.subtitles
-            alternative.fetcher = FrameFetcher(webView: webView, frame: candidate.frame)
             validated.media.alternatives.append(alternative)
         }
         return validated.media
