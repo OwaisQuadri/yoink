@@ -439,7 +439,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 if attempt.refreshed.contains(key) {
                     attempt.exhausted.insert(key)
                 } else {
-                    attempt.refreshKinds[key] = check.request.kind
+                    let isContradicted = reportedKind != nil && reportedKind != check.source.addressKind
+                    attempt.refreshKinds[key] = isContradicted ? .file : check.request.kind
                     attempt.refreshRanks[check.source.id] = check.media?.kind ?? reportedKind ?? check.source.kind
                 }
             }
@@ -521,7 +522,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             guard isProbed || chosen != nil || isPending else { return nil }
             let target = chosen ?? first
             guard documents.contains(target.documentID) || isPending else { return nil }
-            let isWaitingForScan = !scannedDocuments.contains(target.documentID) && elapsed < .seconds(1)
+            let isWaitingForScan = !scannedDocuments.contains(target.documentID) && elapsed < Self.settlementLimit
             let isNetworkFile = chosen?.videoID.isEmpty == true && checkedKind != .hls
             if isWaitingForScan || isPending || (isNetworkFile && elapsed < .seconds(4)) {
                 _ = await iterator.next()
@@ -588,11 +589,11 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         playerURLs.removeAll()
         if !isKeepingDocuments {
             documents.removeAll()
+            scannedDocuments.removeAll()
             pageHeaders.removeAll()
         }
         observedURLs.removeAll()
         responseKinds.removeAll()
-        scannedDocuments.removeAll()
         pendingDocuments.removeAll()
     }
 
@@ -652,7 +653,6 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         case "server":
             guard message.frameInfo.isMainFrame else { return }
             clearSources(isKeepingDocuments: true)
-            scannedDocuments.insert(documentID)
         case "scanned":
             scannedDocuments.insert(documentID)
         case "removed":

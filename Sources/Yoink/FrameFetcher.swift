@@ -93,6 +93,7 @@ final class FrameFetcher {
     private let webView: WKWebView
     private let frame: WKFrameInfo
 
+    nonisolated let credentialOrigin: URL?
     let isDirectBackup: Bool
     let backupKind: FoundMedia.Kind?
     let isRefreshed: Bool
@@ -100,6 +101,8 @@ final class FrameFetcher {
     init(webView: WKWebView, frame: WKFrameInfo, isDirectBackup: Bool = false, backupKind: FoundMedia.Kind? = nil, isRefreshed: Bool = false) {
         self.webView = webView
         self.frame = frame
+        let origin = frame.securityOrigin
+        credentialOrigin = URL(string: "\(origin.protocol)://\(origin.host):\(origin.port)")
         self.isDirectBackup = isDirectBackup
         self.backupKind = backupKind
         self.isRefreshed = isRefreshed

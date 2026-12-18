@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import Testing
 import WebKit
 @testable import Yoink
@@ -211,6 +212,31 @@ struct SnifferSourceTests {
         try await verifySavedVideo(media)
         let savedPayload = try await sniffer.webView.evaluateJavaScript("window.savedPayload")
         #expect(savedPayload as? String == expected)
+    }
+
+    @Test func concurrentHLSReportAndCookieDuringTheDASHCheckKeepTheEpisodeOverThePreview() async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
+        var isFirstRequest = true
+        let media = try await findOnLoopback("""
+            <video preload="none" src="episode.mpd"><source src="preview.mp4"></video>
+            """, using: sniffer) { path in
+            guard path == "/episode.mpd" else { return ("200 OK", "sample") }
+            if isFirstRequest {
+                isFirstRequest = false
+                _ = try await sniffer.webView.callAsyncJavaScript("""
+                    await (await fetch('/episode.mpd')).text();
+                    await window.webkit.messageHandlers.setCookie.postMessage('/episode.mpd');
+                    """, contentWorld: .page)
+                return ("403 Forbidden", "")
+            }
+            return ("200 OK\r\nContent-Type: application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:1,\nepisode.ts\n#EXT-X-ENDLIST")
+        }
+
+        #expect(media.url.path == "/episode.mpd")
+        #expect(media.headers["Cookie"]?.contains("access=") == true)
+        #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
     }
 
     @Test func delayedHLSReportOverridesTheFailedDASHHintAtTheSameAddress() async throws {
@@ -520,6 +546,34 @@ struct SnifferSourceTests {
         let checks = try await sniffer.webView.evaluateJavaScript("window.checks")
         #expect(checks as? Int == 2)
         #expect(media.url.path == (isAccessChangedAgain ? "/backup.mp4" : "/episode.m3u8"))
+    }
+
+    @Test func earlyPreviewProbeKeepsTheEpisodeAndCaptionsAfterAParserBlockingScript() async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        var isPreviewProbed = false
+        let media = try await findOnLoopback("""
+            <video preload="none" src="preview.mp4">
+                <script src="player.js"></script>
+                <track kind="captions" src="episode.vtt" srclang="en">
+            </video>
+            """, using: sniffer) { path in
+            if path == "/preview.mp4" { isPreviewProbed = true }
+            if path == "/player.js" {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while !isPreviewProbed {
+                    try #require(ContinuousClock.now < deadline)
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                try await Task.sleep(for: .milliseconds(1500))
+                return ("200 OK\r\nContent-Type: text/javascript", "document.querySelector('video').src = 'episode.m3u8';")
+            }
+            if path == "/episode.m3u8" { return ("200 OK", "#EXTM3U\n#EXTINF:1,\nepisode.ts\n#EXT-X-ENDLIST") }
+            return ("200 OK", "sample")
+        }
+
+        #expect(media.url.path == "/episode.m3u8")
+        #expect(media.subtitles.map(\.url.path) == ["/episode.vtt"])
     }
 
     @Test func earlyPlaylistProbeWaitsForTheFirstVideoScanToCollectCaptions() async throws {
@@ -1302,6 +1356,46 @@ struct SnifferSourceTests {
         try await MediaCommand.run(Downloader.ffmpegURL, [
             "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "mpeg4", "-f", "matroska", "-"
         ])
+    }
+
+    private func findOnLoopback(_ html: String, using sniffer: Sniffer, response: @escaping @MainActor (String) async throws -> (String, String)) async throws -> FoundMedia {
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        let listener = try NWListener(using: parameters, on: .any)
+        defer { listener.cancel() }
+        let page = "<script>HTMLMediaElement.prototype.play = async () => {};</script>" + html
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 32, maximumLength: 8192) { data, _, _, _ in
+                guard let data, let path = String(decoding: data, as: UTF8.self).split(separator: " ").dropFirst().first else { return connection.cancel() }
+                Task { @MainActor in
+                    do {
+                        let (status, body) = if path == "/" { ("200 OK\r\nContent-Type: text/html", page) } else { try await response(String(path)) }
+                        let message = "HTTP/1.1 \(status)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                        connection.send(content: Data(message.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                    } catch {
+                        Issue.record(error)
+                        connection.cancel()
+                    }
+                }
+            }
+        }
+        let port = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    listener.stateUpdateHandler = nil
+                    continuation.resume(returning: listener.port?.rawValue ?? 0)
+                case .failed(let error):
+                    listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: error)
+                default: return
+                }
+            }
+            listener.start(queue: .global())
+        }
+        let url = try #require(URL(string: "http://localhost:\(port)/"))
+        return try await sniffer.find(url)
     }
 
     private func pageURL(_ html: String, isNativePlayback: Bool = false) throws -> URL {

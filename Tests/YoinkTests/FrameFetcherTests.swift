@@ -5,7 +5,10 @@ import WebKit
 import XCTest
 @testable import Yoink
 
-@MainActor @Test func frameFetcherFollowsBrowserOnlySourceRedirectsButStopsBeforeAForeignHop() async throws {
+@MainActor @Test(arguments: [false, true])
+func frameFetcherFollowsBrowserOnlySourceRedirectsButStopsBeforeAForeignHop(isHLS: Bool) async throws {
+    let sourcePath = isHLS ? "/episode.m3u8" : "/movie.mp4"
+    let signedPath = isHLS ? "/signed/part.ts" : "/signed/movie.mp4"
     let dataStore = WKWebsiteDataStore.nonPersistent()
     let requests = OSAllocatedUnfairLock(initialState: [String]())
     let parameters = NWParameters.tcp
@@ -22,22 +25,23 @@ import XCTest
             switch path {
             case "/":
                 response = ("200 OK\r\nContent-Type: text/html", """
-                    <video preload="none" src="/movie.mp4"></video>
+                    <video preload="none" src="\(sourcePath)"></video>
                     <script>
                     document.querySelector('video').play = async () => {};
                     const send = window.fetch.bind(window);
                     window.fetch = (url, options) => send(url + '?player', options);
                     </script>
                     """)
-            case "/movie.mp4?player": response = ("302 Found\r\nLocation: /signed/movie.mp4", "")
-            case "/signed/movie.mp4": response = ("200 OK", "episode")
+            case "/episode.m3u8?player": response = ("200 OK", "#EXTM3U\n#EXTINF:1,\n/part.ts\n#EXT-X-ENDLIST")
+            case "/movie.mp4?player", "/part.ts?player": response = ("302 Found\r\nLocation: \(signedPath)", "")
+            case "/signed/movie.mp4", "/signed/part.ts": response = ("200 OK", "episode")
             case "/stream.m3u8?player": response = ("302 Found\r\nLocation: /step", "")
             case "/step": response = ("302 Found\r\nLocation: http://127.0.0.1:\(port)/foreign", "")
             default: response = ("403 Forbidden", "")
             }
             let message = "HTTP/1.1 \(response.0)\r\nContent-Length: \(response.1.utf8.count)\r\nConnection: close\r\n\r\n\(response.1)"
             Task { @MainActor in
-                if path == "/signed/movie.mp4", let cookie = HTTPCookie(properties: [
+                if path == signedPath, let cookie = HTTPCookie(properties: [
                     .domain: "unrelated.example", .path: "/", .name: "visit", .value: UUID().uuidString
                 ]) {
                     await dataStore.httpCookieStore.setCookie(cookie)
@@ -64,16 +68,20 @@ import XCTest
     defer { sniffer.reset() }
     let page = try #require(URL(string: "http://localhost:\(port)/"))
     let media = try await sniffer.find(page)
-    #expect(media.fileLayout == .whole)
+    if isHLS {
+        #expect(media.hlsSelection?.video.sampleURL?.path == signedPath)
+    } else {
+        #expect(media.fileLayout == .whole)
+    }
     let fetcher = try #require(media.fetcher)
     let manifest = page.appendingPathComponent("stream.m3u8")
     await #expect(throws: YoinkError.self) {
         _ = try await fetcher.fetchResponse(manifest, requested: nil, timeout: 5, isSourceRequest: true) { _ in }
     }
     let seen = requests.withLock { $0 }
-    #expect(seen.contains("/movie.mp4"))
+    #expect(seen.contains(sourcePath))
     #expect(media.cookies.contains { $0.name == "visit" })
-    #expect(seen.filter { $0 == "/signed/movie.mp4" }.count == 1)
+    #expect(seen.filter { $0 == signedPath }.count == 1)
     #expect(seen.contains("/step"))
     #expect(!seen.contains("/foreign"))
 }

@@ -275,21 +275,29 @@
     }
   };
   window.__yoinkScan = scan;
-  const observe = () => {
+  let isScanned = false;
+  const observe = (isReady = false) => {
     if (isStopped) return;
     if (!attempts) {
       changes.observe(document, { childList: true, subtree: true, attributeFilter: ['src', 'kind', 'srclang'] });
       for (const event of readinessEvents) document.addEventListener(event, onReady, true);
     }
     scan();
-    if (!attempts) post('scanned');
+    if (!isScanned && (isReady || document.readyState === 'complete')) {
+      isScanned = true;
+      post('scanned');
+    }
     if (attempts++ % 3 !== 0 || attempts > 30 || !isHidden) return;
     for (const selector of playSelectors) document.querySelector(selector)?.click();
     for (const element of document.querySelectorAll('button, a, div[role="button"]')) {
       if (/^\s*(play|watch now)\s*$/i.test(element.textContent || '')) { element.click(); break; }
     }
   };
-  document.addEventListener('DOMContentLoaded', () => setTimeout(observe, 0), { once: true });
+  const observeReady = () => setTimeout(() => observe(true), 0);
+  const isLoaded = document.readyState === 'complete' ||
+    (document.readyState === 'interactive' && performance.getEntriesByType('navigation')[0]?.domContentLoadedEventStart > 0);
+  if (isLoaded) observeReady();
+  else document.addEventListener('DOMContentLoaded', observeReady, { once: true });
   const polling = setInterval(observe, 1000);
   const broadcast = (command) => {
     for (let i = 0; i < window.frames.length; i++) {

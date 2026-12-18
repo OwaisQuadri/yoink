@@ -57,10 +57,18 @@ struct DASHAccess: Equatable {
     }
 
     struct Redirects {
-        private(set) var visited: [URL] = []
+        private(set) var visited: [URL]
         private var issued: [HTTPCookie] = []
 
-        mutating func next(_ response: HTTPURLResponse, for media: FoundMedia, isProbe: Bool = false) throws -> URL? {
+        init(visited: [URL] = []) {
+            self.visited = visited
+        }
+
+        func isSameOrigin(as target: URL) -> Bool {
+            visited.allSatisfy { Downloader.sameOrigin($0, target) }
+        }
+
+        mutating func next(_ response: HTTPURLResponse, for media: FoundMedia, access: Downloader.NativeAccess = .verifyOnly) throws -> URL? {
             if response.statusCode == 200 { return nil }
             guard [301, 302, 303, 307, 308].contains(response.statusCode), let source = response.url,
                   let location = response.value(forHTTPHeaderField: "Location"), !location.isEmpty,
@@ -68,17 +76,15 @@ struct DASHAccess: Equatable {
                   source.scheme?.lowercased() != "https" || target.scheme?.lowercased() == "https" else { throw YoinkError.noVideo }
             if visited.last != source { visited.append(source) }
             issued += try Downloader.issuedCookies(response)
-            if !issued.isEmpty {
-                let isSameOrigin = visited.allSatisfy { Downloader.sameOrigin($0, target) }
-                try Downloader.checkAccess(issued, from: source, for: media, isProbe: isProbe && isSameOrigin, redirect: target)
-            }
+            try Downloader.checkAccess(issued, from: source, for: media, access: access, route: self, redirect: target)
             return target
         }
     }
 
     static func redirectCookie(for target: URL, media: FoundMedia, visited: [URL]) throws -> String? {
-        guard media.probeAccess?.nativeCookieStorage?.cookies(for: target)?.isEmpty != false,
-              let storage = URLSessionConfiguration.ephemeral.httpCookieStorage else { throw YoinkError.noVideo }
+        guard media.probeAccess?.nativeCookieStorage?.cookies(for: target)?.isEmpty != false else { throw YoinkError.noVideo }
+        guard !media.cookies.isEmpty else { return nil }
+        guard let storage = URLSessionConfiguration.ephemeral.httpCookieStorage else { throw YoinkError.noVideo }
         for cookie in media.cookies { storage.setCookie(cookie) }
         let scoped = storage.cookies(for: target) ?? []
         guard !scoped.isEmpty else { return nil }
