@@ -98,7 +98,7 @@ enum Downloader {
         return scoped.requestHeaders(for: url)
     }
 
-    private static func checkAccess(_ response: HTTPURLResponse, for media: FoundMedia, isProbe: Bool) throws {
+    static func checkAccess(_ response: HTTPURLResponse, for media: FoundMedia, isProbe: Bool) throws {
         guard let header = response.value(forHTTPHeaderField: "Set-Cookie"), let url = response.url else { return }
         let issued = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: url)
         guard !issued.isEmpty else { throw YoinkError.noVideo }
@@ -107,10 +107,11 @@ enum Downloader {
         updated.cookies += (storage?.cookies ?? []) + issued
         var targets: Set<URL> = [url, media.url]
         if let access = media.probeAccess { targets.formUnion(access.cookieHeaders.keys) }
-        if (300..<400).contains(response.statusCode), let location = response.value(forHTTPHeaderField: "Location"),
+        let isRedirect = (300..<400).contains(response.statusCode)
+        if isRedirect, let location = response.value(forHTTPHeaderField: "Location"),
            let target = URL(string: location, relativeTo: url)?.absoluteURL { targets.insert(target) }
         let isChanged = targets.contains { (updated.requestHeaders(for: $0)["Cookie"] ?? "") != (nativeHeaders(media, for: $0)["Cookie"] ?? "") }
-        guard sameOrigin(url, media.url), issued.allSatisfy({ $0.domain.lowercased() == url.host?.lowercased() }) else {
+        guard !isRedirect, sameOrigin(url, media.url), issued.allSatisfy({ $0.domain.lowercased() == url.host?.lowercased() }) else {
             if isChanged { throw YoinkError.noVideo }
             return
         }
@@ -124,12 +125,14 @@ enum Downloader {
     private class RequestDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         let media: FoundMedia?
         let isProbe: Bool
-        let isSourcePrefix: Bool
+        let isSourceRequest: Bool
+        private var visited: [URL] = []
+        private(set) var destination: (url: URL, cookie: String)?
 
-        init(media: FoundMedia? = nil, isProbe: Bool = false, isSourcePrefix: Bool = false) {
+        init(media: FoundMedia? = nil, isProbe: Bool = false, isSourceRequest: Bool = false) {
             self.media = media
             self.isProbe = isProbe
-            self.isSourcePrefix = isSourcePrefix
+            self.isSourceRequest = isSourceRequest
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
@@ -138,13 +141,31 @@ enum Downloader {
             request.httpShouldHandleCookies = false
             request.setValue(nil, forHTTPHeaderField: "Cookie")
             guard let media else { return request }
-            if isSourcePrefix, !Downloader.sameOrigin(media.url, target) {
-                do { try DASHAccess.checkPrefixRedirect(response, to: target, for: media) } catch { return nil }
-                return request
-            }
-            do { try Downloader.checkAccess(response, for: media, isProbe: isProbe) } catch { return nil }
-            let cookie = media.cookies.isEmpty && !Downloader.sameOrigin(media.url, target) ? nil : Downloader.nativeHeaders(media, for: target)["Cookie"]
-            if isProbe { media.probeAccess?.record(target, cookie: cookie) }
+            let cookie: String?
+            do {
+                if isSourceRequest || (media.kind == .file && task.originalRequest?.url == media.url) {
+                    guard task.originalRequest?.url == media.url, let source = response.url,
+                          try DASHAccess.redirect(response, for: media) == target else { return nil }
+                    visited.append(source)
+                    if visited.contains(where: { !Downloader.sameOrigin($0, target) }) {
+                        let allowed = try DASHAccess.redirectCookie(for: target, media: media, visited: visited)
+                        if isSourceRequest {
+                            destination = allowed.map { (target, $0) }
+                            cookie = nil
+                        } else {
+                            let checked = media.probeAccess?.cookieHeaders[target]
+                            guard checked == allowed || checked == "" else { return nil }
+                            cookie = checked == "" ? nil : allowed
+                        }
+                    } else {
+                        cookie = Downloader.nativeHeaders(media, for: target)["Cookie"]
+                    }
+                } else {
+                    try Downloader.checkAccess(response, for: media, isProbe: isProbe)
+                    cookie = media.cookies.isEmpty && !Downloader.sameOrigin(media.url, target) ? nil : Downloader.nativeHeaders(media, for: target)["Cookie"]
+                }
+            } catch { return nil }
+            if isProbe || isSourceRequest { media.probeAccess?.record(target, cookie: cookie) }
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
             return request
         }
@@ -158,7 +179,7 @@ enum Downloader {
 
         init(_ requested: RequestedRange, media: FoundMedia, isProbe: Bool) {
             self.requested = requested
-            super.init(media: media, isProbe: isProbe, isSourcePrefix: requested.purpose == .sourcePrefix)
+            super.init(media: media, isProbe: isProbe, isSourceRequest: requested.purpose == .sourcePrefix)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
@@ -166,7 +187,7 @@ enum Downloader {
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 if let media { try Downloader.checkAccess(http, for: media, isProbe: isProbe) }
                 if http.statusCode == 416 {
-                    if isSourcePrefix { throw RefusedPrefix() }
+                    if isSourceRequest { throw RefusedPrefix() }
                     throw InvalidRange()
                 }
                 if http.statusCode == 206, dataTask.originalRequest?.value(forHTTPHeaderField: "Range") == nil { throw InvalidRange() }
@@ -217,12 +238,7 @@ enum Downloader {
         MediaCommand.tool("ffmpeg")
     }
 
-    private static func fetch(_ media: FoundMedia, _ url: URL, headers: [String: String], requested: RequestedRange?, isProbe: Bool) async throws -> (Data, HTTPURLResponse) {
-        func recordResponse(_ response: URLResponse?) {
-            guard isProbe, let target = response?.url, target != url, isNetworkURL(target) else { return }
-            media.probeAccess?.record(target, cookie: nativeHeaders(media, for: target)["Cookie"])
-        }
-
+    private static func fetch(_ media: FoundMedia, _ url: URL, headers: [String: String], requested: RequestedRange?, isProbe: Bool, isSourceRequest: Bool) async throws -> (data: Data, response: HTTPURLResponse, destination: (url: URL, cookie: String)?) {
         func validated(_ response: URLResponse) throws -> HTTPURLResponse {
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             if requested == nil { try checkAccess(http, for: media, isProbe: isProbe) }
@@ -249,22 +265,18 @@ enum Downloader {
                     let task = session.dataTask(with: request)
                     task.delegate = receiver
                     task.resume()
-                    defer {
-                        recordResponse(task.response)
-                        task.cancel()
-                    }
+                    defer { task.cancel() }
                     var data = Data(capacity: min(requested.range.count, 5 << 20))
                     for try await chunk in receiver.chunks.stream { data.append(chunk) }
                     try Task.checkCancellation()
                     guard !data.isEmpty else { throw InvalidRange() }
                     guard let response = task.response else { throw URLError(.badServerResponse) }
-                    return (data, try validated(response))
+                    return (data, try validated(response), receiver.destination)
                 }
-                let delegate = RequestDelegate(media: media, isProbe: isProbe)
+                let delegate = RequestDelegate(media: media, isProbe: isProbe, isSourceRequest: isSourceRequest)
                 let (data, response) = try await URLSession.shared.data(for: request, delegate: delegate)
-                recordResponse(response)
                 try Task.checkCancellation()
-                return (data, try validated(response))
+                return (data, try validated(response), nil)
             } catch is RangeReceiver.RefusedPrefix {
                 guard attempt == 0 else { throw InvalidRange() }
                 request.setValue(nil, forHTTPHeaderField: "Range")
@@ -313,7 +325,7 @@ enum Downloader {
         return (result.data, result.total, result.isPartial)
     }
 
-    private static func getResponse(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, purpose: RequestedRange.Purpose = .payload, fileSize: Int? = nil) async throws -> Response {
+    private static func getResponse(_ media: FoundMedia, _ url: URL, range: Range<Int>? = nil, isProbe: Bool = false, purpose: RequestedRange.Purpose = .payload, fileSize: Int? = nil, isSourceRequest: Bool = false) async throws -> Response {
         guard isNetworkURL(url) else { throw YoinkError.noVideo }
         let requested = try range.map { try RequestedRange($0, purpose: purpose, fileSize: fileSize) }
         if let fetcher = media.fetcher {
@@ -323,7 +335,7 @@ enum Downloader {
                 try Task.checkCancellation()
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
                 do {
-                    let result = try await fetcher.fetchResponse(url, requested: requested, timeout: isProbe ? 10 : 120) { target in
+                    let result = try await fetcher.fetchResponse(url, requested: requested, timeout: isProbe ? 10 : 120, isSourceRequest: isSourceRequest) { target in
                         guard isProbe else { return }
                         media.probeAccess?.recordBrowserRedirect()
                         if target != url { media.probeAccess?.record(target, cookie: media.requestHeaders(for: target)["Cookie"]) }
@@ -344,7 +356,16 @@ enum Downloader {
         }
         let directHeaders = nativeHeaders(media, for: url)
         if isProbe { media.probeAccess?.record(url, cookie: directHeaders["Cookie"]) }
-        let (data, response) = try await fetch(media, url, headers: directHeaders, requested: requested, isProbe: isProbe)
+        var result = try await fetch(media, url, headers: directHeaders, requested: requested, isProbe: isProbe, isSourceRequest: isSourceRequest)
+        if let destination = result.destination, try prefixKind(result.data) == .file {
+            guard result.response.url == destination.url, !sameOrigin(media.url, destination.url) else { throw YoinkError.noVideo }
+            var headers = MediaInventory.pageHeaders(media.headers)
+            headers["Cookie"] = destination.cookie
+            media.probeAccess?.record(destination.url, cookie: destination.cookie)
+            result = try await fetch(media, destination.url, headers: headers, requested: requested, isProbe: isProbe, isSourceRequest: true)
+            guard result.response.url == destination.url else { throw YoinkError.noVideo }
+        }
+        let (data, response, _) = result
         let target = response.url ?? url
         guard isNetworkURL(target) else { throw YoinkError.noVideo }
         let total = (response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap { Int($0) }
@@ -597,6 +618,8 @@ enum Downloader {
             }
             inputs = files
         case .file:
+            var media = media
+            if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
             let track = try await fileTrack(media)
             await MainActor.run { tracker.total = track.segments.count }
             let file = work.appendingPathComponent("file")
@@ -659,7 +682,7 @@ enum Downloader {
 
     private static func resolveHLS(_ media: FoundMedia, isProbe: Bool) async throws -> HLSSelection {
         if !isProbe, let selection = media.hlsSelection, selection.isFinished { return selection }
-        var playlist = try await getResponse(media, media.url, isProbe: isProbe)
+        var playlist = try await getResponse(media, media.url, isProbe: isProbe, isSourceRequest: true)
         var text = String(decoding: playlist.data, as: UTF8.self)
         if isProbe, !text.hasPrefix("#EXTM3U") { throw YoinkError.noVideo }
         let variant = HLS.isMaster(text) ? HLS.pickVariant(text, base: playlist.url) : nil
@@ -693,15 +716,21 @@ enum Downloader {
         case dash
     }
 
-    private static func fileSample(_ media: FoundMedia, isProbe: Bool) async throws -> FileSample {
-        let sample = try await getResponse(media, media.url, range: 0..<16, isProbe: isProbe, purpose: .sourcePrefix)
-        let data = sample.data
+    private static func prefixKind(_ data: Data) throws -> FoundMedia.Kind {
         if data.starts(with: "#EXTM3U".utf8) { return .hls }
         let prefix = String(decoding: data, as: UTF8.self).drop { $0.isWhitespace || $0 == "\u{FEFF}" }
         guard !data.isEmpty, prefix.first != "{", prefix.first != "[" else { throw YoinkError.noVideo }
-        if prefix.first == "<" {
+        return prefix.first == "<" ? .dash : .file
+    }
+
+    private static func fileSample(_ media: FoundMedia, isProbe: Bool) async throws -> FileSample {
+        let sample = try await getResponse(media, media.url, range: 0..<16, isProbe: isProbe, purpose: .sourcePrefix)
+        switch try prefixKind(sample.data) {
+        case .hls: return .hls
+        case .dash:
             guard media.fetcher == nil else { throw YoinkError.noVideo }
             return .dash
+        case .file: break
         }
         guard sample.isPartial, let size = sample.total else { return .file(.wholeFile(strongETag: sample.strongETag)) }
         guard size <= 1 << 40 else { throw InvalidRange() }

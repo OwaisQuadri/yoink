@@ -162,15 +162,16 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             !videoID.isEmpty && documentID == other.documentID && videoID == other.videoID
         }
 
-        func isPreferred(over other: Candidate, checks: [UUID: Check] = [:]) -> Bool {
-            let score = self.score(in: checks)
-            let otherScore = other.score(in: checks)
+        func isPreferred(over other: Candidate, attempt: Attempt? = nil) -> Bool {
+            let score = self.score(in: attempt)
+            let otherScore = other.score(in: attempt)
             if score != otherScore { return score > otherScore }
             return isSameVideo(as: other) && isCurrent && !other.isCurrent
         }
 
-        private func score(in checks: [UUID: Check]) -> Int {
-            let rank = switch checks[id]?.media?.kind ?? kind {
+        private func score(in attempt: Attempt?) -> Int {
+            let checkedKind = attempt?.checks[id]?.media?.kind
+            let rank = switch checkedKind ?? responseKind ?? attempt?.refreshRanks[id] ?? addressKind {
             case .hls: 3
             case .dash: 2
             case .file: 1
@@ -202,6 +203,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         let started = ContinuousClock.now
         var checks: [UUID: Check] = [:]
         var refreshKinds: [Candidate.Key: FoundMedia.Kind] = [:]
+        var refreshRanks: [UUID: FoundMedia.Kind] = [:]
         var refreshed = Set<Candidate.Key>()
         var exhausted = Set<Candidate.Key>()
     }
@@ -420,12 +422,13 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 let key = check.source.key
                 guard let headers = pageHeaders[key.documentID], !check.matches(headers: headers, cookies: cookies) else { continue }
                 expired.insert(key)
-                responseKinds[key] = nil
+                let reportedKind = responseKinds.removeValue(forKey: key)
                 frames[key.documentID] = check.source.frame
                 if attempt.refreshed.contains(key) {
                     attempt.exhausted.insert(key)
                 } else {
                     attempt.refreshKinds[key] = check.request.kind
+                    attempt.refreshRanks[check.source.id] = check.media?.kind ?? reportedKind ?? check.source.kind
                 }
             }
             if !expired.isEmpty {
@@ -461,7 +464,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 guard let check = checks[source.id] else { return !attempt.refreshed.contains(source.key) }
                 return check.media != nil
             }
-            let ranked = sources.sorted { $0.isPreferred(over: $1, checks: checks) }
+            let ranked = sources.sorted { $0.isPreferred(over: $1, attempt: attempt) }
             if let previous = owner {
                 if players.contains(where: { $0.documentID == previous.documentID && $0.videoID == previous.videoID }) {
                     owner = ranked.first { $0.isSameVideo(as: previous) } ?? previous
@@ -472,7 +475,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             let chosen = ranked.first { source in
                 guard isEligible(source) else { return false }
                 guard let owner, checks[source.id]?.media == nil else { return true }
-                return source.isSameVideo(as: owner) || source.isPreferred(over: owner, checks: checks) ||
+                return source.isSameVideo(as: owner) || source.isPreferred(over: owner, attempt: attempt) ||
                     (source.documentID == owner.documentID && source.videoID.isEmpty && (source.kind != .file || source.key == owner.key))
             }
             if let chosen, owner == nil, !chosen.videoID.isEmpty,
@@ -484,6 +487,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                     _ = await iterator.next()
                     continue
                 }
+                attempt.refreshRanks[chosen.id] = nil
                 let refreshKind = attempt.refreshKinds.removeValue(forKey: chosen.key)
                 var request = makeMedia(chosen, cookies: cookies, refreshKind: refreshKind)
                 let access = ProbeAccess(isRefreshed: refreshKind != nil)
@@ -641,7 +645,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                   let tracks = body["tracks"] as? [[String: String]], let isPending = body["isPending"] as? Bool else { return }
             let index = players.firstIndex { $0.documentID == documentID && $0.videoID == videoID }
             let previous = index.map { players[$0].sources } ?? []
-            let ids = Dictionary(uniqueKeysWithValues: previous.map { ($0.key, $0.id) })
+            let ids = Dictionary(uniqueKeysWithValues: (previous + network).lazy.map { ($0.key, $0.id) })
             var seen = Set<Candidate.Key>()
             let sources = ([current] + declared).compactMap { text -> Candidate? in
                 guard var source = candidate(text, isCurrent: text == current), seen.insert(source.key).inserted else { return nil }

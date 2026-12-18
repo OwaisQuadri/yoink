@@ -1,6 +1,73 @@
+import Network
+import os
+import Testing
 import WebKit
 import XCTest
 @testable import Yoink
+
+@MainActor @Test func frameFetcherFollowsBrowserOnlySourceRedirectsButStopsBeforeAForeignHop() async throws {
+    let requests = OSAllocatedUnfairLock(initialState: [String]())
+    let parameters = NWParameters.tcp
+    parameters.requiredInterfaceType = .loopback
+    let listener = try NWListener(using: parameters, on: .any)
+    defer { listener.cancel() }
+    listener.newConnectionHandler = { [weak listener] connection in
+        guard let port = listener?.port?.rawValue else { return connection.cancel() }
+        connection.start(queue: .global())
+        connection.receive(minimumIncompleteLength: 32, maximumLength: 8192) { data, _, _, _ in
+            guard let data, let path = String(decoding: data, as: UTF8.self).split(separator: " ").dropFirst().first else { return connection.cancel() }
+            requests.withLock { $0.append(String(path)) }
+            let response: (String, String)
+            switch path {
+            case "/":
+                response = ("200 OK\r\nContent-Type: text/html", """
+                    <video preload="none" src="/movie.mp4"></video>
+                    <script>
+                    document.querySelector('video').play = async () => {};
+                    const send = window.fetch.bind(window);
+                    window.fetch = (url, options) => send(url + '?player', options);
+                    </script>
+                    """)
+            case "/movie.mp4?player": response = ("302 Found\r\nLocation: /signed/movie.mp4", "")
+            case "/signed/movie.mp4": response = ("200 OK", "episode")
+            case "/stream.m3u8?player": response = ("302 Found\r\nLocation: /step", "")
+            case "/step": response = ("302 Found\r\nLocation: http://127.0.0.1:\(port)/foreign", "")
+            default: response = ("403 Forbidden", "")
+            }
+            let message = "HTTP/1.1 \(response.0)\r\nContent-Length: \(response.1.utf8.count)\r\nConnection: close\r\n\r\n\(response.1)"
+            connection.send(content: Data(message.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+    let port = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                listener.stateUpdateHandler = nil
+                continuation.resume(returning: listener.port?.rawValue ?? 0)
+            case .failed(let error):
+                listener.stateUpdateHandler = nil
+                continuation.resume(throwing: error)
+            default: return
+            }
+        }
+        listener.start(queue: .global())
+    }
+    let sniffer = Sniffer(dataStore: .nonPersistent())
+    defer { sniffer.reset() }
+    let page = try #require(URL(string: "http://localhost:\(port)/"))
+    let media = try await sniffer.find(page)
+    #expect(media.fileLayout == .whole)
+    let fetcher = try #require(media.fetcher)
+    let manifest = page.appendingPathComponent("stream.m3u8")
+    await #expect(throws: YoinkError.self) {
+        _ = try await fetcher.fetchResponse(manifest, requested: nil, timeout: 5, isSourceRequest: true) { _ in }
+    }
+    let seen = requests.withLock { $0 }
+    #expect(seen.contains("/movie.mp4"))
+    #expect(seen.contains("/signed/movie.mp4"))
+    #expect(seen.contains("/step"))
+    #expect(!seen.contains("/foreign"))
+}
 
 @MainActor
 final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {

@@ -85,13 +85,13 @@ struct SnifferSourceTests {
         controller.addUserScript(script)
     }
 
-    @Test(arguments: [("/episode", false), ("/episode?name=movie.mp4", false), ("/episode", true)])
-    func delayedPlaylistFetchOutranksTheWorkingPreviewAfterPlaybackSettles(address: String, isPreviewCookieChanged: Bool) async throws {
+    @Test(arguments: [("/episode", ""), ("/episode?name=movie.mp4", ""), ("/episode", "/preview.mp4"), ("/episode", "/episode")])
+    func delayedPlaylistFetchOutranksTheWorkingPreviewAfterPlaybackSettles(address: String, cookiePath: String) async throws {
         let episode = try await videoFixture()
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
         try interceptPageFetch(sniffer)
-        if isPreviewCookieChanged {
+        if !cookiePath.isEmpty {
             sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
         }
         let media = try await find(in: """
@@ -99,22 +99,26 @@ struct SnifferSourceTests {
             <script>
             const video = Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0));
             const previewProbe = new Promise(resolve => { window.previewProbed = resolve; });
+            window.checks = 0;
             window.respond = async (url, options) => {
+                if (options?.headers.Range === 'bytes=0-15' && new URL(url).pathname === '/episode') window.checks++;
                 if (options && !options.headers.Range) window.savedPayload = new URL(url).pathname;
                 if (url.endsWith('preview.mp4')) {
                     window.previewProbed();
                     return new Response(video);
                 }
-                if (url.endsWith('episode.ts')) return new Response(video);
+                if (url.endsWith('preview.ts')) await window.webkit.messageHandlers.setCookie.postMessage('/episode');
+                if (url.endsWith('.ts')) return new Response(video);
                 if (url === '\(address)') {
                     await previewProbe;
-                    if (\(isPreviewCookieChanged)) {
+                    if (\(cookiePath == "/preview.mp4")) {
                         window.previewCookie ??= window.webkit.messageHandlers.setCookie.postMessage('/preview.mp4');
                         await window.previewCookie;
                     }
                     await new Promise(resolve => setTimeout(resolve, 450));
                 }
-                return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST', {
+                const segment = \(cookiePath == "/episode") && window.checks === 1 ? 'preview.ts' : 'episode.ts';
+                return new Response(`#EXTM3U\\n#EXTINF:1,\\n${segment}\\n#EXT-X-ENDLIST`, {
                     headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
                 });
             };
@@ -122,6 +126,8 @@ struct SnifferSourceTests {
             </script>
             """, using: sniffer)
 
+        let checks = try await sniffer.webView.evaluateJavaScript("window.checks")
+        #expect(checks as? Int == (cookiePath == "/episode" ? 2 : 1))
         #expect(media.url.path == "/episode")
         #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
         #expect(media.subtitles.isEmpty)
@@ -415,27 +421,45 @@ struct SnifferSourceTests {
         #expect(media.alternatives.isEmpty)
     }
 
-    @Test func initiallyUnownedPlaylistGetsCaptionsWhenPlaybackAssignsItToTheEmptyPlayer() async throws {
+    @Test(arguments: [false, true])
+    func initiallyUnownedPlaylistGetsCaptionsWhenPlaybackAssignsItToTheEmptyPlayer(isGrantRequired: Bool) async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
+        sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
         let media = try await find(in: """
             <video preload="none"></video>
             <script>
-            document.querySelector('video').play = async function () {
-                if (this.src) return;
-                new XMLHttpRequest().open('GET', 'http://localhost:9/episode.m3u8');
-                await new Promise(resolve => setTimeout(resolve, 450));
-                this.src = 'episode.m3u8';
-                this.insertAdjacentHTML('beforeend', '<track kind="captions" src="episode.vtt" srclang="es">');
+            const player = document.querySelector('video');
+            const assign = () => {
+                player.src = 'episode.m3u8';
+                player.insertAdjacentHTML('beforeend', '<track kind="captions" src="episode.vtt" srclang="es">');
             };
+            player.play = async () => {
+                if (player.src) return;
+                new XMLHttpRequest().open('GET', 'http://localhost:9/episode.m3u8');
+                if (\(isGrantRequired)) return;
+                await new Promise(resolve => setTimeout(resolve, 450));
+                assign();
+            };
+            window.checks = 0;
             window.fetch = async url => {
-                if (url.endsWith('episode.m3u8')) return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+                if (url.endsWith('episode.m3u8')) {
+                    if (++window.checks === 1 && \(isGrantRequired)) {
+                        await window.webkit.messageHandlers.setCookie.postMessage('/episode.m3u8');
+                        return new Response(null, { status: 403 });
+                    }
+                    return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+                }
+                if (\(isGrantRequired) && url.endsWith('episode.ts')) assign();
                 return new Response(new Uint8Array(16));
             };
             </script>
             """, using: sniffer)
 
+        let checks = try await sniffer.webView.evaluateJavaScript("window.checks")
+        #expect(checks as? Int == (isGrantRequired ? 2 : 1))
         #expect(media.url.lastPathComponent == "episode.m3u8")
+        #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
         #expect(media.subtitles.map(\.url.lastPathComponent) == ["episode.vtt"])
         #expect(media.subtitles.map(\.language) == ["es"])
     }

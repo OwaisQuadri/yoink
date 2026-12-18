@@ -17,7 +17,11 @@ final class FrameFetcher {
         const timer = setTimeout(abort, timeout);
         window.addEventListener(requestID, abort);
         try {
-            const options = { signal: controller.signal, yoinkProbe: true, redirect: isSourcePrefix ? 'error' : 'follow' };
+            const options = { signal: controller.signal, yoinkProbe: true, redirect: 'follow' };
+            if (isSourceRequest || isSourcePrefix) {
+                if (new URL(url).origin === location.origin) options.mode = 'same-origin';
+                else options.redirect = 'error';
+            }
             let response = await fetch(url, { ...options, headers: range ? { Range: range } : {} });
             recordResponse(response);
             const isPlainRetry = (isPrefixSample && response.status === 206 && !response.headers.has('content-range')) || (isSourcePrefix && response.status === 416);
@@ -111,12 +115,13 @@ final class FrameFetcher {
         return (result.data, result.total, result.isPartial)
     }
 
-    func fetchResponse(_ url: URL, requested: Downloader.RequestedRange?, timeout: TimeInterval, onRedirect: @escaping @Sendable (URL) -> Void) async throws -> Downloader.Response {
+    func fetchResponse(_ url: URL, requested: Downloader.RequestedRange?, timeout: TimeInterval, isSourceRequest: Bool = false, onRedirect: @escaping @Sendable (URL) -> Void) async throws -> Downloader.Response {
         let requestID = UUID().uuidString
         let arguments: [String: Any] = [
             "url": url.absoluteString, "range": requested?.header ?? "", "timeout": Int(timeout * 1000),
             "isPrefixSample": requested?.isSample == true && requested?.range.lowerBound == 0, "requestID": requestID,
-            "isSourcePrefix": requested?.purpose == .sourcePrefix, "rangeLength": requested?.range.count ?? 0
+            "isSourceRequest": isSourceRequest, "isSourcePrefix": requested?.purpose == .sourcePrefix,
+            "rangeLength": requested?.range.count ?? 0
         ]
         let gate = Gate()
         return try await withTaskCancellationHandler {

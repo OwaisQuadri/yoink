@@ -33,53 +33,50 @@ struct DASHAccess: Equatable {
 
         var target = media.url
         var cookie = access.cookie
+        var visited: [URL] = []
         for _ in 0...10 {
             let (data, response) = try await access.fetch(target, session: session, cookie: nil)
-            let next = try redirect(response)
+            let next = try redirect(response, for: media)
             let isPublicManifest = next == nil && ManifestRoot.isMPD(data)
             if let cookie, !cookie.isEmpty {
                 guard cookie.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
                       isPublicManifest || target.host?.lowercased() == media.url.host?.lowercased() else { throw YoinkError.noVideo }
                 let (browserData, browserResponse) = try await access.fetch(target, session: session, cookie: cookie)
                 guard browserResponse.url == response.url, browserResponse.statusCode == response.statusCode,
-                      try redirect(browserResponse) == next, next != nil || browserData == data else { throw YoinkError.noVideo }
+                      try redirect(browserResponse, for: media) == next, next != nil || browserData == data else { throw YoinkError.noVideo }
             }
             guard let next else {
                 guard isPublicManifest else { throw YoinkError.noVideo }
                 return access
             }
+            visited.append(target)
             target = next
-            cookie = try access.redirectCookie(for: target, media: media)
+            cookie = try redirectCookie(for: target, media: media, visited: visited)
+            media.probeAccess?.record(target, cookie: cookie)
         }
         throw YoinkError.noVideo
     }
 
-    static func checkPrefixRedirect(_ response: HTTPURLResponse, to target: URL, for media: FoundMedia) throws {
-        guard try redirect(response) == target else { throw YoinkError.noVideo }
-        _ = try DASHAccess(media).redirectCookie(for: target, media: media)
-    }
-
-    private static func redirect(_ response: HTTPURLResponse) throws -> URL? {
+    static func redirect(_ response: HTTPURLResponse, for media: FoundMedia) throws -> URL? {
         if response.statusCode == 200 { return nil }
         guard [301, 302, 303, 307, 308].contains(response.statusCode),
-              response.value(forHTTPHeaderField: "Set-Cookie") == nil,
               let location = response.value(forHTTPHeaderField: "Location"), !location.isEmpty,
               let next = URL(string: location, relativeTo: response.url)?.absoluteURL, MediaInventory.isHTTPURL(next),
               response.url?.scheme?.lowercased() != "https" || next.scheme?.lowercased() == "https" else { throw YoinkError.noVideo }
+        try Downloader.checkAccess(response, for: media, isProbe: false)
         return next
     }
 
-    private func redirectCookie(for target: URL, media: FoundMedia) throws -> String? {
-        guard media.probeAccess?.nativeCookieStorage?.cookies(for: target)?.isEmpty != false,
+    static func redirectCookie(for target: URL, media: FoundMedia, visited: [URL]) throws -> String? {
+        guard media.probeAccess?.nativeCookieStorage?.cookies(for: media.url)?.isEmpty != false,
+              media.probeAccess?.nativeCookieStorage?.cookies(for: target)?.isEmpty != false,
               let storage = URLSessionConfiguration.ephemeral.httpCookieStorage else { throw YoinkError.noVideo }
         for cookie in media.cookies { storage.setCookie(cookie) }
         let scoped = storage.cookies(for: target) ?? []
-        let header = HTTPCookie.requestHeaderFields(with: scoped)["Cookie"]
-        media.probeAccess?.record(target, cookie: header)
         guard !scoped.isEmpty else { return nil }
-        guard let host = target.host?.lowercased(), let header, !header.isEmpty else { throw YoinkError.noVideo }
-        let defaultPort = url.scheme?.lowercased() == "https" ? 443 : 80
-        if host != url.host?.lowercased() {
+        guard let host = target.host?.lowercased(), let header = HTTPCookie.requestHeaderFields(with: scoped)["Cookie"],
+              !header.isEmpty else { throw YoinkError.noVideo }
+        if visited.contains(where: { $0.host?.lowercased() != host }) {
             guard target.scheme?.lowercased() == "https" else { throw YoinkError.noVideo }
             let path = target.path(percentEncoded: true)
             for cookie in scoped {
@@ -87,9 +84,11 @@ struct DASHAccess: Equatable {
                 guard cookie.domain.lowercased() == host, cookie.path.hasPrefix("/"),
                       path == cookie.path || path.hasPrefix(prefix) else { throw YoinkError.noVideo }
             }
-        } else if target.scheme?.lowercased() != url.scheme?.lowercased() {
-            throw YoinkError.noVideo
-        } else if (target.port ?? defaultPort) != (url.port ?? defaultPort) {
+        }
+        let defaultPort = target.scheme?.lowercased() == "https" ? 443 : 80
+        for url in visited where url.host?.lowercased() == host {
+            guard target.scheme?.lowercased() == url.scheme?.lowercased() else { throw YoinkError.noVideo }
+            guard (target.port ?? defaultPort) != (url.port ?? defaultPort) else { continue }
             guard var source = URLComponents(url: url, resolvingAgainstBaseURL: true) else { throw YoinkError.noVideo }
             source.port = target.port
             guard let sourceURL = source.url else { throw YoinkError.noVideo }
