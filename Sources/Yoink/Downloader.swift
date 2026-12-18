@@ -242,7 +242,8 @@ enum Downloader {
             _ = try await get(media, first.url, range: range, isProbe: true, isSample: first.byteRange == nil)
             media.hlsSelection = selection.isFinished ? selection : nil
         case .dash:
-            _ = try await get(media, media.url, isProbe: true)
+            if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
+            media.dashAccess = try await DASHAccess.verified(for: media)
         }
         return media
     }
@@ -339,6 +340,7 @@ enum Downloader {
 
     private static func acquireSource(_ media: FoundMedia, work: URL, tracker: ProgressTracker, subtitleChoice: SubtitleChoice) async throws -> (URL, [SubtitleTrack], String?) {
         let inputs: [String]
+        var headers: [String: String] = [:]
         var selectedAudioLanguage: String?
         var subtitles = media.subtitles
         var timeline = TransportTimeline.available([])
@@ -364,9 +366,9 @@ enum Downloader {
             _ = try await download(track, media: media, to: file, tracker: tracker)
             inputs = [file.path]
         case .dash:
+            headers = try await DASHAccess.verified(for: media).headers
             inputs = [media.url.absoluteString]
         }
-        let headers = media.kind == .dash ? media.headers : [:]
         var sourceTracks: [SubtitleTrack] = []
         if !subtitleChoice.languages.isEmpty {
             for input in inputs {

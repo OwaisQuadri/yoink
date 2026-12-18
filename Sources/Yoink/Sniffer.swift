@@ -31,6 +31,7 @@ struct FoundMedia {
     var subtitles: [RemoteSubtitle] = []
     var cookies: [HTTPCookie] = []
     var probeAccess: ProbeAccess?
+    var dashAccess: DASHAccess?
     var fileLayout: Downloader.FileLayout?
     var hlsSelection: Downloader.HLSSelection?
     var alternatives: [FoundMedia] = []
@@ -48,6 +49,7 @@ struct FoundMedia {
         }
         guard isHeaderChanged || isChildChanged else { return false }
         probeAccess = nil
+        dashAccess = nil
         fileLayout = nil
         hlsSelection = nil
         return true

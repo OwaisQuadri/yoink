@@ -35,7 +35,9 @@ Generation runs one job at a time in five-minute audio chunks. Downloading other
 
 ## How it works
 
-Yoink loads the page in a hidden web view and mutes playback while it finds the video. If a direct file is large enough and the server supports byte ranges, Yoink can download up to 16 ranges at once. Parallel requests may not save time if they share a speed limit. Without range support, Yoink downloads the whole file in one request. Yoink writes file ranges in order and does the same for segments it downloads from HLS (HTTP Live Streaming) playlists. The bundled `ffmpeg` handles DASH (Dynamic Adaptive Streaming over HTTP) streams and packages the audio and video into one MP4 file without re-encoding them.
+Yoink loads the page in a hidden web view and mutes playback while it finds the video. If a direct file is large enough and the server supports byte ranges, Yoink can download up to 16 ranges at once. Parallel requests may not save time if they share a speed limit. Without range support, Yoink downloads the whole file in one request. Yoink writes file ranges in order and does the same for segments it downloads from HLS (HTTP Live Streaming) playlists.
+
+Yoink 0.0.8 uses the bundled `ffmpeg` for public DASH (Dynamic Adaptive Streaming over HTTP) streams. Yoink skips a DASH stream if the site requires sign-in for the playlist or returns a different playlist with browser cookies. If the same player offers another source, Yoink tries it. `ffmpeg` packages the audio and video into one MP4 file without re-encoding them.
 
 All work runs on the Mac. Yoink has no server.
 
