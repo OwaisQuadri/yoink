@@ -445,7 +445,8 @@ enum Downloader {
         guard case .ranges(let size) = layout else {
             return HLSTrack(segments: [HLSSegment(url: media.url, duration: 0, byteRange: nil, keyURL: nil, iv: nil)])
         }
-        let slots = min(parallelRequests(media), size / (256 << 10))
+        let minimumRangeSize = media.fetcher == nil && media.kind == .file ? 128 << 10 : 256 << 10
+        let slots = size < 512 << 10 ? 1 : min(parallelRequests(media), size / minimumRangeSize)
         let count = max(slots, 1 + (size - 1) / (5 << 20))
         let (length, extra) = size.quotientAndRemainder(dividingBy: count)
         let segments = (0..<count).map { index in
