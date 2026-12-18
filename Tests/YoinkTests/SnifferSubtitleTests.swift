@@ -6,7 +6,7 @@ import XCTest
 @Test func dashProbeAndRemuxDoNotForwardBrowserCredentials() {
     let input = "https://video.example/movie.mpd"
     let headers = [
-        "Origin": "https://player.example", "Referer": "https://player.example/watch",
+        "Origin": "https://player.example", "Referer": "https://player.example/watch#access_token=private-fragment",
         "Cookie": "session=private", "Authorization": "Bearer private"
     ]
     let probe = MediaInventory.probeArguments(input, headers: headers)

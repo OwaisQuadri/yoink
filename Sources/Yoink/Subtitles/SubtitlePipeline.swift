@@ -14,20 +14,30 @@ struct MediaInventory: Decodable {
     let streams: [Stream]
     let format: Format
 
-    static func headerArguments(_ headers: [String: String], for input: String) -> [String] {
-        func isHTTPURL(_ value: String) -> Bool {
-            guard let url = URL(string: value), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-                  url.host?.isEmpty == false, url.user == nil, url.password == nil else { return false }
-            return (1...65535).contains(url.port ?? 80)
-        }
+    static func isHTTPURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return false }
+        return (1...65535).contains(url.port ?? 80)
+    }
 
-        guard isHTTPURL(input) else { return [] }
-        var arguments = ["-user_agent", Sniffer.userAgent]
-        var fields = ""
+    static func pageHeaders(_ headers: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
         for name in ["Origin", "Referer"] {
             guard let value = headers[name], value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
-                  isHTTPURL(value) else { continue }
-            fields += "\(name): \(value)\r\n"
+                  var page = URLComponents(string: value), let url = page.url, isHTTPURL(url) else { continue }
+            page.fragment = nil
+            result[name] = page.string
+        }
+        return result
+    }
+
+    static func headerArguments(_ headers: [String: String], for input: String) -> [String] {
+        guard let url = URL(string: input), isHTTPURL(url) else { return [] }
+        var arguments = ["-user_agent", Sniffer.userAgent]
+        let page = pageHeaders(headers)
+        var fields = ""
+        for name in ["Origin", "Referer"] {
+            if let value = page[name] { fields += "\(name): \(value)\r\n" }
         }
         if !fields.isEmpty { arguments += ["-headers", fields] }
         return arguments

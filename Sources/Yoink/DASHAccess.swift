@@ -6,12 +6,9 @@ struct DASHAccess: Equatable {
     private let cookie: String?
 
     private init(_ media: FoundMedia) throws {
-        guard Self.isPublicURL(media.url) else { throw YoinkError.noVideo }
+        guard MediaInventory.isHTTPURL(media.url) else { throw YoinkError.noVideo }
         url = media.url
-        headers = media.headers.filter { name, value in
-            (name == "Origin" || name == "Referer") && !value.contains(where: \.isNewline)
-                && URL(string: value).map(Self.isPublicURL) == true
-        }
+        headers = MediaInventory.pageHeaders(media.headers)
         let scoped = media.requestHeaders(for: media.url).filter { name, value in
             name.lowercased() == "cookie" && !value.isEmpty && (name == "Cookie" || media.cookies.isEmpty)
         }
@@ -19,12 +16,13 @@ struct DASHAccess: Equatable {
         cookie = scoped.values.first
     }
 
-    static func verified(for media: FoundMedia) async throws -> DASHAccess {
+    static func verified(for media: FoundMedia, protocolClasses: [AnyClass]? = nil) async throws -> DASHAccess {
         try Task.checkCancellation()
         let access = try DASHAccess(media)
         if media.dashAccess == access { return access }
         media.probeAccess?.record(media.url, cookie: access.cookie)
         let configuration = URLSessionConfiguration.ephemeral
+        if let protocolClasses { configuration.protocolClasses = protocolClasses }
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
@@ -37,14 +35,16 @@ struct DASHAccess: Equatable {
         for _ in 0...10 {
             let (data, response) = try await access.fetch(target, session: session, cookie: nil)
             let next = try redirect(response)
+            let isPublicManifest = next == nil && ManifestRoot.isMPD(data)
             if let cookie, !cookie.isEmpty {
-                guard !cookie.contains(where: \.isNewline) else { throw YoinkError.noVideo }
+                guard cookie.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
+                      isPublicManifest || target.host?.lowercased() == media.url.host?.lowercased() else { throw YoinkError.noVideo }
                 let (browserData, browserResponse) = try await access.fetch(target, session: session, cookie: cookie)
                 guard browserResponse.url == response.url, browserResponse.statusCode == response.statusCode,
                       try redirect(browserResponse) == next, next != nil || browserData == data else { throw YoinkError.noVideo }
             }
             guard let next else {
-                guard ManifestRoot.isMPD(data) else { throw YoinkError.noVideo }
+                guard isPublicManifest else { throw YoinkError.noVideo }
                 return access
             }
             target = next
@@ -56,8 +56,10 @@ struct DASHAccess: Equatable {
     private static func redirect(_ response: HTTPURLResponse) throws -> URL? {
         if response.statusCode == 200 { return nil }
         guard [301, 302, 303, 307, 308].contains(response.statusCode),
+              response.value(forHTTPHeaderField: "Set-Cookie") == nil,
               let location = response.value(forHTTPHeaderField: "Location"), !location.isEmpty,
-              let next = URL(string: location, relativeTo: response.url)?.absoluteURL, isPublicURL(next) else { throw YoinkError.noVideo }
+              let next = URL(string: location, relativeTo: response.url)?.absoluteURL, MediaInventory.isHTTPURL(next),
+              response.url?.scheme?.lowercased() != "https" || next.scheme?.lowercased() == "https" else { throw YoinkError.noVideo }
         return next
     }
 
@@ -68,18 +70,25 @@ struct DASHAccess: Equatable {
         let header = HTTPCookie.requestHeaderFields(with: scoped)["Cookie"]
         media.probeAccess?.record(target, cookie: header)
         guard !scoped.isEmpty else { return nil }
-        guard target.scheme?.lowercased() == url.scheme?.lowercased(), target.host?.lowercased() == url.host?.lowercased() else {
-            throw YoinkError.noVideo
-        }
+        guard let host = target.host?.lowercased(), let header, !header.isEmpty else { throw YoinkError.noVideo }
         let defaultPort = url.scheme?.lowercased() == "https" ? 443 : 80
-        if (target.port ?? defaultPort) != (url.port ?? defaultPort) {
+        if host != url.host?.lowercased() {
+            guard target.scheme?.lowercased() == "https" else { throw YoinkError.noVideo }
+            let path = target.path(percentEncoded: true)
+            for cookie in scoped {
+                let prefix = cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/"
+                guard cookie.domain.lowercased() == host, cookie.path.hasPrefix("/"),
+                      path == cookie.path || path.hasPrefix(prefix) else { throw YoinkError.noVideo }
+            }
+        } else if target.scheme?.lowercased() != url.scheme?.lowercased() {
+            throw YoinkError.noVideo
+        } else if (target.port ?? defaultPort) != (url.port ?? defaultPort) {
             guard var source = URLComponents(url: url, resolvingAgainstBaseURL: true) else { throw YoinkError.noVideo }
             source.port = target.port
             guard let sourceURL = source.url else { throw YoinkError.noVideo }
             let sourcePaths = Set((storage.cookies(for: sourceURL) ?? []).map(\.path))
             guard scoped.allSatisfy({ $0.path != "/" && !sourcePaths.contains($0.path) }) else { throw YoinkError.noVideo }
         }
-        guard let header, !header.isEmpty else { throw YoinkError.noVideo }
         return header
     }
 
@@ -98,12 +107,6 @@ struct DASHAccess: Equatable {
             try Task.checkCancellation()
             throw YoinkError.noVideo
         }
-    }
-
-    private static func isPublicURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
-        return (1...65535).contains(url.port ?? 80)
     }
 
     private final class ManifestRoot: NSObject, XMLParserDelegate {
