@@ -28,7 +28,8 @@ struct BrowserObservationTests {
         #expect(after["tracks"] as? [[String: String]] == [["url": "https://example.invalid/episode.vtt", "language": "es"]])
     }
 
-    @Test func serverClickPreservesPlaylistTypeForARequestStartedInTheChildFrame() async throws {
+    @Test(arguments: [false, true])
+    func serverClickPreservesPlaylistTypeForARequestStartedInTheChildFrame(isParentRequest: Bool) async throws {
         let messages = try await observe("""
             <button>Server 1</button><button id="next">Server 2</button>
             <iframe srcdoc="<p>Player</p>"></iframe>
@@ -37,7 +38,8 @@ struct BrowserObservationTests {
             window.addEventListener('load', () => {
                 const child = frames[0];
                 document.getElementById('next').onclick = () => {
-                    child.fetch('http://localhost:9/episode').then(() => {
+                    const url = 'http://localhost:9/episode';
+                    child.fetch(\(isParentRequest) ? new Request(url) : url).then(() => {
                         window.webkit.messageHandlers.yoink.postMessage({ kind: 'response' });
                     });
                     child.postMessage('respond', '*');

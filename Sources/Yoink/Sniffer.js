@@ -37,9 +37,14 @@
   };
 
   const originalFetch = window.fetch;
+  const requestURL = Object.getOwnPropertyDescriptor(Request.prototype, 'url').get;
   window.fetch = function (input, ...rest) {
     if (isStopped || rest[0]?.yoinkProbe) return originalFetch.call(this, input, ...rest);
-    const send = observeRequest(input instanceof Request ? input.url : input);
+    let url = input;
+    if (input && typeof input === 'object') {
+      try { if ('url' in input) url = requestURL.call(input); } catch {}
+    }
+    const send = observeRequest(url);
     return originalFetch.call(this, input, ...rest).then((response) => {
       const type = response.headers.get('content-type') || '';
       if (/mpegurl/i.test(type)) send?.('hls');

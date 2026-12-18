@@ -127,26 +127,42 @@ struct SnifferSourceTests {
         #expect(media.alternatives.isEmpty)
     }
 
-    @Test(arguments: [false, true])
-    func extensionlessPlaylistKeepsItsNetworkTypeAndPlayerCaptions(isNetworkFirst: Bool) async throws {
+    enum PlaylistReport: CaseIterable {
+        case beforeScan, afterScan, absent
+    }
+
+    @Test(arguments: PlaylistReport.allCases)
+    func extensionlessPlaylistResolvesAsHLSWithPlayerCaptions(report: PlaylistReport) async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
         let media = try await find(in: """
             <video preload="none" src="streams/episode"><track kind="captions" src="episode.vtt" srclang="es"></video>
             <script>
             const playlist = '#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST';
-            window.fetch = async url => new Response(url.endsWith('/episode') ? playlist : new Uint8Array(2));
-            if (!\(isNetworkFirst)) window.__yoinkScan();
-            const request = new XMLHttpRequest();
-            request.open('GET', 'streams/episode');
-            Object.defineProperty(request, 'responseText', { value: playlist });
-            request.dispatchEvent(new Event('load'));
+            window.fetch = async (url, options) => {
+                if (url.endsWith('/episode.ts')) return new Response(new Uint8Array(2));
+                if (!url.endsWith('/episode')) return new Response(null, { status: 404 });
+                if (options.headers.Range === 'bytes=0-15') {
+                    return new Response(playlist.slice(0, 16), {
+                        status: 206, headers: { 'Content-Range': `bytes 0-15/${playlist.length}` }
+                    });
+                }
+                return new Response(playlist);
+            };
+            if (\(report != .beforeScan)) window.__yoinkScan();
+            if (\(report != .absent)) {
+                const request = new XMLHttpRequest();
+                request.open('GET', 'streams/episode');
+                Object.defineProperty(request, 'responseText', { value: playlist });
+                request.dispatchEvent(new Event('load'));
+            }
             </script>
             """, using: sniffer)
 
         #expect(media.kind == .hls)
         #expect(media.hlsSelection?.video.segments.first?.url.path == "/streams/episode.ts")
         #expect(media.subtitles.map(\.url.lastPathComponent) == ["episode.vtt"])
+        #expect(media.subtitles.map(\.language) == ["es"])
     }
 
     @Test(arguments: [false, true])
@@ -427,22 +443,31 @@ struct SnifferSourceTests {
         #expect(inventory.streams.contains { $0.codec_type == "video" })
     }
 
-    @Test func unchangedFailedSourceDoesNotSkipTheDelayedReplacementOnServerTwo() async throws {
+    enum ServerChange: CaseIterable {
+        case unchanged, fragment, replacementVideo
+    }
+
+    @Test(arguments: ServerChange.allCases)
+    func unchangedFailedSourceDoesNotSkipTheDelayedReplacementOnServerTwo(change: ServerChange) async throws {
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
         let media = try await find(in: """
             <video preload="none" src="missing.mp4"></video>
             <button>Server 1</button><button id="second">Server 2</button><button id="third">Server 3</button>
             <script>
-            const video = document.querySelector('video');
             window.clicks = [];
             document.querySelector('#second').onclick = () => {
                 window.clicks.push(2);
-                setTimeout(() => { video.src = 'second.mp4'; }, 450);
+                if (\(change == .fragment)) location.hash = 'server-2';
+                if (\(change == .replacementVideo)) {
+                    const video = document.querySelector('video');
+                    video.replaceWith(video.cloneNode(true));
+                }
+                setTimeout(() => { document.querySelector('video').src = 'second.mp4'; }, 450);
             };
             document.querySelector('#third').onclick = () => {
                 window.clicks.push(3);
-                video.src = 'third.mp4';
+                document.querySelector('video').src = 'third.mp4';
             };
             window.fetch = async url => url.endsWith('missing.mp4')
                 ? new Response(null, { status: 404 }) : new Response(new Uint8Array(16));

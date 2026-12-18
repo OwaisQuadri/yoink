@@ -24,7 +24,7 @@ struct FoundMedia {
     }
 
     let url: URL
-    let kind: Kind
+    var kind: Kind
     let title: String
     var headers: [String: String]
     var fetcher: FrameFetcher?
@@ -104,6 +104,8 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             let page: String
             let url: URL
             let kind: FoundMedia.Kind
+
+            var failureAddress: Substring { url.absoluteString.prefix { $0 != "#" } }
         }
 
         let url: URL
@@ -216,7 +218,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
         webView.load(URLRequest(url: pageURL))
 
         var checks: [Candidate.Key: Check] = [:]
-        var previousFailures = Set<Candidate.Key>()
+        var previousFailures = Set<Substring>()
         var serverIndex = 0
         var isAnyServerSeen = false
         var isOutOfServers = false
@@ -232,7 +234,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             if let chosen = choices().first {
                 isAnyServerSeen = true
                 if let media = try await playableMedia(chosen, checks: &checks, events: events, deadline: deadline) { return media }
-                isSwitchDue = isSwitchDue || !previousFailures.contains(chosen.key)
+                isSwitchDue = isSwitchDue || !previousFailures.contains(chosen.key.failureAddress)
             }
             if !isOutOfServers, isSwitchDue {
                 try Task.checkCancellation()
@@ -241,7 +243,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 let isClicked = try await webView.callAsyncJavaScript(Self.clickServer, arguments: ["index": serverIndex], contentWorld: .page) as? Bool ?? false
                 log.info("server \(serverIndex) clicked: \(isClicked)")
                 if isClicked {
-                    previousFailures = Set(checks.compactMap { key, check in check.media == nil ? key : nil })
+                    previousFailures = Set(checks.compactMap { key, check in check.media == nil ? key.failureAddress : nil })
                     checks.removeAll()
                     lastChange = Date()
                 } else {
@@ -371,10 +373,14 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                checks[chosen.key] != nil || checks.values.allSatisfy({ $0.media == nil }) {
                 owner = chosen
             }
-            if let chosen, checks[chosen.key] == nil {
+            if var chosen, checks[chosen.key] == nil {
                 var request = makeMedia(chosen, cookies: cookies)
                 request.probeAccess = ProbeAccess()
                 let media = try await probe(chosen, request: request)
+                if chosen.kind == .file, media?.kind == .hls {
+                    chosen.kind = .hls
+                    formats[chosen.documentID]?[chosen.url] = .hls
+                }
                 checks[chosen.key] = Check(request: request, media: media)
                 isProbed = true
                 finalScan = nil
@@ -457,12 +463,11 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
     }
 
     private func choices() -> [Candidate] {
-        let owned = players.flatMap(\.sources).map { source in
+        (players.flatMap(\.sources) + network).map { source in
             var source = source
             source.kind = formats[source.documentID]?[source.url] ?? source.kind
             return source
-        }
-        return (owned + network).sorted { $0.isPreferred(over: $1) }
+        }.sorted { $0.isPreferred(over: $1) }
     }
 
     private static func isAd(_ url: URL) -> Bool {

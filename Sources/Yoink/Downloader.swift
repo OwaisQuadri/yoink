@@ -226,6 +226,13 @@ enum Downloader {
     static func probe(_ media: FoundMedia) async throws -> FoundMedia {
         var media = media
         switch media.kind {
+        case .file:
+            if case .file(let layout) = try await fileSample(media, isProbe: true) {
+                media.fileLayout = layout
+                return media
+            }
+            media.kind = .hls
+            fallthrough
         case .hls:
             if media.probeAccess == nil { media.probeAccess = ProbeAccess() }
             let selection = try await resolveHLS(media, isProbe: true)
@@ -234,8 +241,6 @@ enum Downloader {
             guard !range.isEmpty else { throw YoinkError.noVideo }
             _ = try await get(media, first.url, range: range, isProbe: true, isSample: first.byteRange == nil)
             media.hlsSelection = selection.isFinished ? selection : nil
-        case .file:
-            media.fileLayout = try await fileLayout(media, isProbe: true)
         case .dash:
             _ = try await get(media, media.url, isProbe: true)
         }
@@ -439,16 +444,23 @@ enum Downloader {
         return (tracks, selection.subtitles, selection.selectedAudioLanguage)
     }
 
-    private static func fileLayout(_ media: FoundMedia, isProbe: Bool) async throws -> FileLayout {
+    private enum FileSample {
+        case file(FileLayout)
+        case hls
+    }
+
+    private static func fileSample(_ media: FoundMedia, isProbe: Bool) async throws -> FileSample {
         let (data, total, isPartial) = try await get(media, media.url, range: 0..<16, isProbe: isProbe, isSample: true)
+        if data.starts(with: "#EXTM3U".utf8) { return .hls }
         guard let first = data.first, ![UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains(first) else { throw YoinkError.noVideo }
-        guard isPartial, let size = total else { return .whole }
+        guard isPartial, let size = total else { return .file(.whole) }
         guard size <= 1 << 40 else { throw InvalidRange() }
-        return .ranges(size)
+        return .file(.ranges(size))
     }
 
     static func fileTrack(_ media: FoundMedia) async throws -> HLSTrack {
-        let layout = if let layout = media.fileLayout { layout } else { try await fileLayout(media, isProbe: false) }
+        let sample = if let layout = media.fileLayout { FileSample.file(layout) } else { try await fileSample(media, isProbe: false) }
+        guard case .file(let layout) = sample else { throw YoinkError.noVideo }
         guard case .ranges(let size) = layout else {
             return HLSTrack(segments: [HLSSegment(url: media.url, duration: 0, byteRange: nil, keyURL: nil, iv: nil)])
         }
