@@ -6,7 +6,8 @@
   const documentID = `${Date.now()}-${Math.random()}`;
   const videoIDs = new WeakMap();
   const lastVideoSource = new WeakMap();
-  const started = new WeakSet();
+  const attemptedSource = new WeakMap();
+  const pendingPlayback = new Map();
   let nextVideoID = 0;
   const changes = new MutationObserver(() => observeVideos());
   const ownerID = (video) => {
@@ -72,26 +73,34 @@
     });
   };
   let attempts = 0;
+  let isStopped = false;
   const observe = () => {
+    if (isStopped) return;
     observeVideos();
     for (const entry of performance.getEntriesByType('resource')) check(entry.name);
     document.querySelectorAll('video').forEach((video) => {
-      if (started.has(video) && video.paused) return;
-      if (video.src || video.querySelector('source[src]') || !video.paused) started.add(video);
+      if (pendingPlayback.has(video)) return;
+      const source = video.srcObject || video.src || video.querySelector('source[src]')?.src || '';
+      if (video.paused && attemptedSource.get(video) === source) return;
+      attemptedSource.set(video, source);
       video.muted = true;
       video.preload = 'none';
       const stop = () => {
+        if (pendingPlayback.get(video) !== stop) return;
+        clearTimeout(timeout);
         video.removeEventListener('playing', onPlaying);
+        pendingPlayback.delete(video);
         video.pause();
       };
       const onPlaying = () => {
-        started.add(video);
         clearTimeout(timeout);
-        setTimeout(stop, 0);
+        timeout = setTimeout(stop, 0);
       };
-      const timeout = setTimeout(stop, 250);
+      const isPlaying = !video.paused && video.readyState >= video.HAVE_FUTURE_DATA;
+      let timeout = setTimeout(stop, isPlaying ? 250 : 5000);
+      pendingPlayback.set(video, stop);
       video.addEventListener('playing', onPlaying, { once: true });
-      if (video.paused) video.play()?.catch(() => {});
+      if (video.paused) video.play()?.catch(stop);
     });
     if (attempts++ % 3 !== 0 || attempts > 30) return;
     for (const selector of playSelectors) document.querySelector(selector)?.click();
@@ -100,5 +109,17 @@
     }
   };
   document.addEventListener('DOMContentLoaded', () => setTimeout(observe, 0), { once: true });
-  setInterval(observe, 1000);
+  const polling = setInterval(observe, 1000);
+  window.__yoinkStopDiscovery = () => {
+    if (isStopped) return;
+    isStopped = true;
+    clearInterval(polling);
+    changes.disconnect();
+    for (const stop of pendingPlayback.values()) stop();
+    document.querySelectorAll('video').forEach((video) => { if (!video.paused) video.pause(); });
+    for (let i = 0; i < window.frames.length; i++) window.frames[i].postMessage('__yoinkStopDiscovery', '*');
+  };
+  window.addEventListener('message', (event) => {
+    if (event.source === parent && event.data === '__yoinkStopDiscovery') window.__yoinkStopDiscovery();
+  });
 })();

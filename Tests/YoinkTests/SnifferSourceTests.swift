@@ -169,32 +169,39 @@ struct SnifferSourceTests {
     }
 
     @Test func nativePreloadNonePlaybackRevealsTheSourceOnPlaying() async throws {
+        let clip = FileManager.default.temporaryDirectory.appendingPathComponent("yoink-playback-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: clip) }
+        _ = try await MediaCommand.run(Downloader.ffmpegURL, [
+            "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:d=1", "-c:v", "h264_videotoolbox", "-movflags", "+faststart", clip.path
+        ])
+        let video = try Data(contentsOf: clip).base64EncodedString()
+
+        _ = NSApplication.shared
         let sniffer = Sniffer()
-        sniffer.attach(to: NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1)))
         defer { sniffer.reset() }
+        let size = sniffer.webView.frame.size
+        let leftEdge = NSScreen.screens.map { $0.frame.minX }.min() ?? 0
+        let panel = NSPanel(
+            contentRect: NSRect(origin: NSPoint(x: leftEdge - size.width, y: 0), size: size),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        sniffer.attach(to: try #require(panel.contentView))
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+
         let media = try await find(in: """
-            <video muted preload="none" src="about:blank"></video>
-            <canvas width="64" height="64"></canvas>
+            <video muted preload="none" src="data:video/mp4;base64,\(video)"></video>
             <script>
             const video = document.querySelector('video');
-            const canvas = document.querySelector('canvas');
-            const context = canvas.getContext('2d');
             window.playbackEvents = [];
             window.addEventListener('error', event => window.playbackEvents.push(event.message));
             for (const name of ['play', 'playing', 'pause', 'error']) {
                 video.addEventListener(name, event => window.playbackEvents.push(`${name}:${event.isTrusted}`));
             }
-            video.srcObject = canvas.captureStream(30);
-            let frame = 0;
-            const draw = () => {
-                context.fillStyle = frame++ % 2 ? 'black' : 'white';
-                context.fillRect(0, 0, canvas.width, canvas.height);
-            };
-            draw();
-            const timer = setInterval(draw, 33);
             video.addEventListener('playing', event => {
                 if (!event.isTrusted) return;
-                clearInterval(timer);
                 video.insertAdjacentHTML('beforeend', '<source src="main.mp4">');
             }, { once: true });
             window.fetch = async () => new Response(new Uint8Array(16));

@@ -141,7 +141,11 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 continuation.yield(())
             }
         }
-        defer { timer.cancel(); updates = nil }
+        defer {
+            timer.cancel()
+            updates = nil
+            webView.evaluateJavaScript("window.__yoinkStopDiscovery?.()", completionHandler: nil)
+        }
         webView.load(URLRequest(url: pageURL))
 
         var firstFreshCandidate = 0
