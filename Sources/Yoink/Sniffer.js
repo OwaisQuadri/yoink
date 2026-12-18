@@ -62,7 +62,7 @@
     document.querySelectorAll('video').forEach((video) => {
       const videoID = ownerID(video);
       const sources = video.querySelectorAll('source[src]');
-      const src = video.src || (sources.length ? '' : video.currentSrc);
+      const src = video.src || video.currentSrc;
       if (lastVideoSource.get(video) !== src) {
         lastVideoSource.set(video, src);
         if (src) send(src, 'video', '', videoID);
@@ -72,6 +72,7 @@
       }
     });
   };
+  const readinessEvents = ['loadstart', 'loadedmetadata', 'canplay'];
   let attempts = 0;
   let isStopped = false;
   const observe = () => {
@@ -85,11 +86,16 @@
       attemptedSource.set(video, source);
       video.muted = true;
       video.preload = 'none';
+      const videoID = ownerID(video);
+      const reportPlayback = (isPending) => window.webkit.messageHandlers.yoink.postMessage({ kind: 'playback', documentID, videoID, isPending });
       const stop = () => {
         if (pendingPlayback.get(video) !== stop) return;
         clearTimeout(timeout);
         video.removeEventListener('playing', onPlaying);
+        video.removeEventListener('error', stop);
         pendingPlayback.delete(video);
+        if (!isStopped) observeVideos();
+        reportPlayback(false);
         video.pause();
       };
       const onPlaying = () => {
@@ -100,8 +106,20 @@
       let timeout = setTimeout(stop, isPlaying ? 250 : 5000);
       pendingPlayback.set(video, stop);
       video.addEventListener('playing', onPlaying, { once: true });
-      if (video.paused) video.play()?.catch(stop);
+      video.addEventListener('error', stop, { once: true });
+      reportPlayback(true);
+      if (video.paused) {
+        try {
+          const playback = video.play();
+          if (playback) playback.then(onPlaying, stop);
+          else if (video.paused) stop();
+        } catch { stop(); }
+      }
     });
+    if (!attempts) {
+      for (const event of readinessEvents) document.addEventListener(event, observeVideos, true);
+      window.webkit.messageHandlers.yoink.postMessage({ kind: 'scanned', documentID });
+    }
     if (attempts++ % 3 !== 0 || attempts > 30) return;
     for (const selector of playSelectors) document.querySelector(selector)?.click();
     for (const element of document.querySelectorAll('button, a, div[role="button"]')) {
@@ -115,6 +133,7 @@
     isStopped = true;
     clearInterval(polling);
     changes.disconnect();
+    for (const event of readinessEvents) document.removeEventListener(event, observeVideos, true);
     for (const stop of pendingPlayback.values()) stop();
     document.querySelectorAll('video').forEach((video) => { if (!video.paused) video.pause(); });
     for (let i = 0; i < window.frames.length; i++) window.frames[i].postMessage('__yoinkStopDiscovery', '*');
