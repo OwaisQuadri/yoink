@@ -6,14 +6,14 @@ final class FrameFetcher {
         const controller = new AbortController();
         let reader;
         const abort = () => {
-            reader?.cancel();
+            reader?.cancel().catch(() => {});
             controller.abort();
         };
         const timer = setTimeout(abort, timeout);
         window.addEventListener(requestID, abort);
         try {
             let response = await fetch(url, { headers: range ? { Range: range } : {}, signal: controller.signal });
-            const isHiddenRange = isFile && isPrefixSample && response.status === 206 && !response.headers.has('content-range');
+            const isHiddenRange = isPrefixSample && response.status === 206 && !response.headers.has('content-range');
             if (isHiddenRange) {
                 response.body?.cancel().catch(() => {});
                 response = await fetch(url, { headers: {}, signal: controller.signal });
@@ -56,7 +56,7 @@ final class FrameFetcher {
                         count += chunk.length;
                     }
                 } finally {
-                    await reader.cancel().catch(() => {});
+                    reader.cancel().catch(() => {});
                 }
                 controller.signal.throwIfAborted();
                 if (!count || count > rangeLength) return { isInvalidRange: true };

@@ -73,6 +73,49 @@ final class FrameFetcherTests: XCTestCase, WKScriptMessageHandler {
         XCTAssertEqual(requests as? [String], ["bytes=0-15", "whole", "whole", "bytes=0-15", "bytes=0-15", "whole"])
     }
 
+    func testHiddenContentRangeAllowsBoundedWholeSegmentProbeButNotHLSByteRanges() async throws {
+        let (webView, source) = try await loadFrame("""
+            window.requests = [];
+            window.fetch = async (url, options) => {
+                if (url.endsWith('.m3u8')) {
+                    const range = url.endsWith('ranged.m3u8') ? '#EXT-X-BYTERANGE:4@0' : '';
+                    return new Response(`#EXTM3U
+            #EXTINF:1,
+            ${range}
+            segment.ts
+            #EXT-X-ENDLIST`);
+                }
+                const range = options.headers.Range;
+                window.requests.push(range || 'whole');
+                if (range) return new Response(new Uint8Array(range === 'bytes=0-1' ? 2 : 4), { status: 206 });
+                if (window.isCancelled) return new Response(new Uint8Array([1, 2, 3, 4]));
+                return new Response(new ReadableStream({
+                    start(controller) { controller.enqueue(new Uint8Array([1, 2])); },
+                    pull(controller) { controller.error(new Error('Read beyond sample')); },
+                    cancel() { window.isCancelled = true; return new Promise(() => {}); }
+                }, { highWaterMark: 0 }));
+            };
+            """)
+        let base = source.url.deletingLastPathComponent()
+        let whole = FoundMedia(url: base.appendingPathComponent("whole.m3u8"), kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher)
+        let media = try await Downloader.probe(whole)
+        let segment = try XCTUnwrap(media.hlsSelection?.video.segments.first)
+        let payload = try await Downloader.get(media, segment.url, range: segment.byteRange)
+        XCTAssertEqual(payload.data, Data([1, 2, 3, 4]))
+
+        let ranged = FoundMedia(url: base.appendingPathComponent("ranged.m3u8"), kind: .hls, title: "Video", headers: [:], fetcher: source.fetcher)
+        do {
+            try await Downloader.probe(ranged)
+            XCTFail("Accepted a hidden HLS byte-range probe")
+        } catch is Downloader.InvalidRange {}
+        do {
+            _ = try await Downloader.get(ranged, segment.url, range: 0..<4)
+            XCTFail("Accepted a hidden HLS byte-range payload")
+        } catch is Downloader.InvalidRange {}
+        let requests = try await webView.evaluateJavaScript("window.requests")
+        XCTAssertEqual(requests as? [String], ["bytes=0-1", "whole", "whole", "bytes=0-1", "bytes=0-3"])
+    }
+
     func testInterruptedRangeRetriesWithoutKeepingBytesFromFailedStream() async throws {
         let (webView, media) = try await loadFrame("""
             window.requests = [];

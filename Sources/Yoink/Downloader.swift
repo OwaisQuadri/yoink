@@ -200,8 +200,11 @@ enum Downloader {
                 try Task.checkCancellation()
                 if attempt > 0 { try await Task.sleep(for: .seconds(attempt)) }
                 do {
-                    return try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isFile: isFile, isSample: isSample, fileSize: fileSize)
+                    let result = try await fetcher.fetch(url, range: range, timeout: isProbe ? 10 : 120, isFile: isFile, isSample: isSample, fileSize: fileSize)
+                    try Task.checkCancellation()
+                    return result
                 } catch let error as InvalidRange {
+                    try Task.checkCancellation()
                     throw error
                 } catch is CancellationError {
                     throw CancellationError()
@@ -227,7 +230,7 @@ enum Downloader {
             guard let first = selection.video.segments.first else { throw YoinkError.noVideo }
             let range = first.byteRange?.prefix(2) ?? 0..<2
             guard !range.isEmpty else { throw YoinkError.noVideo }
-            _ = try await get(media, first.url, range: range, isProbe: true, isSample: true)
+            _ = try await get(media, first.url, range: range, isProbe: true, isSample: first.byteRange == nil)
             media.hlsSelection = selection.isFinished ? selection : nil
         case .file:
             media.fileLayout = try await fileLayout(media, isProbe: true)
@@ -288,7 +291,7 @@ enum Downloader {
             do {
                 let source = attempt == 0 ? media : try await probeAlternative(media.alternatives[attempt - 1])
                 let tracker = await ProgressTracker(onProgress: onProgress)
-                return try await acquireSource(source, work: directory, tracker: tracker, subtitleChoice: subtitleChoice)
+                return try await acquireSource(source, work: directory, tracker: tracker, subtitleChoice: subtitleChoice, isVideoRequired: !media.alternatives.isEmpty)
             } catch {
                 try Task.checkCancellation()
                 guard attempt < media.alternatives.count, isSourceFailure(error) else { throw error }
@@ -327,7 +330,7 @@ enum Downloader {
         }
     }
 
-    private static func acquireSource(_ media: FoundMedia, work: URL, tracker: ProgressTracker, subtitleChoice: SubtitleChoice) async throws -> (URL, [SubtitleTrack], String?) {
+    private static func acquireSource(_ media: FoundMedia, work: URL, tracker: ProgressTracker, subtitleChoice: SubtitleChoice, isVideoRequired: Bool) async throws -> (URL, [SubtitleTrack], String?) {
         let inputs: [String]
         var selectedAudioLanguage: String?
         var subtitles = media.subtitles
@@ -370,9 +373,12 @@ enum Downloader {
         }
         let staged = work.appendingPathComponent("video.mkv")
         try await remux(inputs, audioInput: inputs.count > 1 ? 1 : 0, headers: media.kind == .dash ? media.headers : [:], to: staged)
-        guard !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
+        guard isVideoRequired || !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
         let stagedInventory = try await MediaInventory.read(staged)
-        let videoStart = stagedInventory.streams.first { $0.codec_type == "video" }?.start_time.flatMap(Double.init) ?? 0
+        let video = stagedInventory.streams.first { $0.codec_type == "video" }
+        if isVideoRequired && video == nil { throw YoinkError.noVideo }
+        guard !subtitleChoice.languages.isEmpty else { return (staged, [], selectedAudioLanguage) }
+        let videoStart = video?.start_time.flatMap(Double.init) ?? 0
         let formatStart = stagedInventory.format.start_time.flatMap(Double.init) ?? 0
         let presentationShift: Int
         do {
