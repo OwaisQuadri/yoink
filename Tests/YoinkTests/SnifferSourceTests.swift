@@ -85,8 +85,11 @@ struct SnifferSourceTests {
         controller.addUserScript(script)
     }
 
-    @Test(arguments: [("/episode", ""), ("/episode?name=movie.mp4", ""), ("/episode", "/preview.mp4"), ("/episode", "/episode")])
-    func delayedPlaylistFetchOutranksTheWorkingPreviewAfterPlaybackSettles(address: String, cookiePath: String) async throws {
+    @Test(arguments: [
+        ("/episode", "", false), ("/episode?name=movie.mp4", "", false), ("/episode", "/preview.mp4", false),
+        ("/episode", "/episode", false), ("/episode", "/episode", true)
+    ])
+    func delayedPlaylistFetchOutranksTheWorkingPreviewAfterPlaybackSettles(address: String, cookiePath: String, isFallback: Bool) async throws {
         let episode = try await videoFixture()
         let sniffer = Sniffer(dataStore: .nonPersistent())
         defer { sniffer.reset() }
@@ -94,8 +97,9 @@ struct SnifferSourceTests {
         if !cookiePath.isEmpty {
             sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
         }
+        let broken = cookiePath == "/episode" && !isFallback ? "<source src='broken.m3u8'>" : ""
         let media = try await find(in: """
-            <video preload="none" src="preview.mp4"><track kind="captions" src="preview.vtt" srclang="en"></video>
+            <video preload="none" src="preview.mp4">\(broken)<track kind="captions" src="preview.vtt" srclang="en"></video>
             <script>
             const video = Uint8Array.from(atob('\(episode.base64EncodedString())'), c => c.charCodeAt(0));
             const previewProbe = new Promise(resolve => { window.previewProbed = resolve; });
@@ -107,7 +111,21 @@ struct SnifferSourceTests {
                     window.previewProbed();
                     return new Response(video);
                 }
-                if (url.endsWith('preview.ts')) await window.webkit.messageHandlers.setCookie.postMessage('/episode');
+                if (url.endsWith('broken.m3u8')) return new Response(null, { status: 404 });
+                if (url.endsWith('preview.ts')) {
+                    await window.webkit.messageHandlers.setCookie.postMessage('/episode');
+                    if (\(isFallback)) {
+                        const player = document.querySelector('video');
+                        player.insertAdjacentHTML('beforeend', '<source src="preview.mp4"><source src="episode">');
+                        player.src = 'primary.m3u8';
+                        window.__yoinkScan();
+                    }
+                }
+                if (url.endsWith('primary.m3u8')) return new Response('#EXTM3U\\n#EXTINF:1,\\n#EXT-X-BYTERANGE:16@0\\nprimary.ts\\n#EXT-X-ENDLIST');
+                if (url.endsWith('primary.ts')) {
+                    if (options.headers.Range !== 'bytes=0-1') return new Response(null, { status: 416 });
+                    return new Response(new Uint8Array(2), { status: 206, headers: { 'Content-Range': 'bytes 0-1/16' } });
+                }
                 if (url.endsWith('.ts')) return new Response(video);
                 if (url === '\(address)') {
                     await previewProbe;
@@ -122,16 +140,24 @@ struct SnifferSourceTests {
                     headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
                 });
             };
-            document.querySelector('video').play = async () => { void fetch('\(address)'); };
+            document.querySelector('video').play = async function () {
+                if (this.src.endsWith('preview.mp4')) void fetch('\(address)');
+            };
             </script>
             """, using: sniffer)
 
+        if isFallback {
+            try #require(media.url.path == "/primary.m3u8")
+            let checks = try await sniffer.webView.evaluateJavaScript("window.checks")
+            #expect(checks as? Int == 1)
+        } else {
+            #expect(media.url.path == "/episode")
+            #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
+            #expect(media.subtitles.isEmpty)
+        }
+        try await verifySavedVideo(media)
         let checks = try await sniffer.webView.evaluateJavaScript("window.checks")
         #expect(checks as? Int == (cookiePath == "/episode" ? 2 : 1))
-        #expect(media.url.path == "/episode")
-        #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
-        #expect(media.subtitles.isEmpty)
-        try await verifySavedVideo(media)
         let savedPayload = try await sniffer.webView.evaluateJavaScript("window.savedPayload")
         #expect(savedPayload as? String == "/episode.ts")
     }
@@ -462,6 +488,38 @@ struct SnifferSourceTests {
         #expect(media.hlsSelection?.video.segments.first?.url.path == "/episode.ts")
         #expect(media.subtitles.map(\.url.lastPathComponent) == ["episode.vtt"])
         #expect(media.subtitles.map(\.language) == ["es"])
+    }
+
+    @Test(arguments: [false, true])
+    func playerAdoptionRetriesAFailedIndependentPlaylistOnlyOnce(isAccessChangedAgain: Bool) async throws {
+        let sniffer = Sniffer(dataStore: .nonPersistent())
+        defer { sniffer.reset() }
+        sniffer.webView.configuration.userContentController.addScriptMessageHandler(ProbeCookie(), contentWorld: .page, name: "setCookie")
+        let media = try await find(in: """
+            <video preload="none"></video>
+            <script>
+            const player = document.querySelector('video');
+            player.play = async () => {
+                if (!player.src) new XMLHttpRequest().open('GET', '/episode.m3u8');
+            };
+            window.checks = 0;
+            window.fetch = async url => {
+                if (!url.endsWith('episode.m3u8')) return new Response(new Uint8Array(16));
+                if (++window.checks === 1) {
+                    player.src = 'episode.m3u8';
+                    player.insertAdjacentHTML('beforeend', '<source src="backup.mp4">');
+                    window.__yoinkScan();
+                    return new Response(null, { status: 403 });
+                }
+                if (\(isAccessChangedAgain)) await window.webkit.messageHandlers.setCookie.postMessage('/episode.m3u8');
+                return new Response('#EXTM3U\\n#EXTINF:1,\\nepisode.ts\\n#EXT-X-ENDLIST');
+            };
+            </script>
+            """, using: sniffer)
+
+        let checks = try await sniffer.webView.evaluateJavaScript("window.checks")
+        #expect(checks as? Int == 2)
+        #expect(media.url.path == (isAccessChangedAgain ? "/backup.mp4" : "/episode.m3u8"))
     }
 
     @Test func earlyPlaylistProbeWaitsForTheFirstVideoScanToCollectCaptions() async throws {

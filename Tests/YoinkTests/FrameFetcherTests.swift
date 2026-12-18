@@ -6,6 +6,7 @@ import XCTest
 @testable import Yoink
 
 @MainActor @Test func frameFetcherFollowsBrowserOnlySourceRedirectsButStopsBeforeAForeignHop() async throws {
+    let dataStore = WKWebsiteDataStore.nonPersistent()
     let requests = OSAllocatedUnfairLock(initialState: [String]())
     let parameters = NWParameters.tcp
     parameters.requiredInterfaceType = .loopback
@@ -35,7 +36,14 @@ import XCTest
             default: response = ("403 Forbidden", "")
             }
             let message = "HTTP/1.1 \(response.0)\r\nContent-Length: \(response.1.utf8.count)\r\nConnection: close\r\n\r\n\(response.1)"
-            connection.send(content: Data(message.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            Task { @MainActor in
+                if path == "/signed/movie.mp4", let cookie = HTTPCookie(properties: [
+                    .domain: "unrelated.example", .path: "/", .name: "visit", .value: UUID().uuidString
+                ]) {
+                    await dataStore.httpCookieStore.setCookie(cookie)
+                }
+                connection.send(content: Data(message.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
         }
     }
     let port = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
@@ -52,7 +60,7 @@ import XCTest
         }
         listener.start(queue: .global())
     }
-    let sniffer = Sniffer(dataStore: .nonPersistent())
+    let sniffer = Sniffer(dataStore: dataStore)
     defer { sniffer.reset() }
     let page = try #require(URL(string: "http://localhost:\(port)/"))
     let media = try await sniffer.find(page)
@@ -64,7 +72,8 @@ import XCTest
     }
     let seen = requests.withLock { $0 }
     #expect(seen.contains("/movie.mp4"))
-    #expect(seen.contains("/signed/movie.mp4"))
+    #expect(media.cookies.contains { $0.name == "visit" })
+    #expect(seen.filter { $0 == "/signed/movie.mp4" }.count == 1)
     #expect(seen.contains("/step"))
     #expect(!seen.contains("/foreign"))
 }

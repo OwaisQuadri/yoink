@@ -7,7 +7,7 @@ final class ProbeAccess: @unchecked Sendable {
     let nativeCookieStorage = URLSessionConfiguration.ephemeral.httpCookieStorage
     private let lock = NSLock()
     private var cookiesByURL: [URL: String] = [:]
-    private var isBrowserRedirected = false
+    private var browserRedirectOrigins = Set<URL?>()
     private let isBrowserRefresh: Bool
     private var isNativeChanged = false
 
@@ -27,14 +27,23 @@ final class ProbeAccess: @unchecked Sendable {
         }
     }
 
-    func recordBrowserRedirect() {
-        lock.withLock { isBrowserRedirected = true }
+    func recordBrowserRedirect(sameOrigin: URL? = nil) {
+        _ = lock.withLock { browserRedirectOrigins.insert(sameOrigin) }
     }
 
     fileprivate func changedHiddenRoute(from previous: [HTTPCookie], to current: [HTTPCookie]) -> Bool {
-        guard lock.withLock({ isBrowserRedirected }) else { return false }
+        let origins = lock.withLock { browserRedirectOrigins }
+        guard !origins.isEmpty else { return false }
+        func isRelevant(_ cookie: HTTPCookie) -> Bool {
+            let domain = cookie.domain.lowercased()
+            return origins.contains { origin in
+                guard let origin, let host = origin.host?.lowercased() else { return true }
+                if cookie.isSecure && origin.scheme?.lowercased() != "https" { return false }
+                return host == domain || (domain.hasPrefix(".") && ".\(host)".hasSuffix(domain))
+            }
+        }
         func snapshot(_ cookies: [HTTPCookie]) -> Set<[String]> {
-            Set(cookies.map { [$0.domain, $0.path, $0.name, $0.value, String($0.isSecure)] })
+            Set(cookies.lazy.filter(isRelevant).map { [$0.domain, $0.path, $0.name, $0.value, String($0.isSecure)] })
         }
         return snapshot(previous) != snapshot(current)
     }
@@ -169,9 +178,12 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
             return isSameVideo(as: other) && isCurrent && !other.isCurrent
         }
 
+        func schedulingKind(in attempt: Attempt?) -> FoundMedia.Kind {
+            attempt?.checks[id]?.media?.kind ?? responseKind ?? attempt?.refreshRanks[id] ?? addressKind
+        }
+
         private func score(in attempt: Attempt?) -> Int {
-            let checkedKind = attempt?.checks[id]?.media?.kind
-            let rank = switch checkedKind ?? responseKind ?? attempt?.refreshRanks[id] ?? addressKind {
+            let rank = switch schedulingKind(in: attempt) {
             case .hls: 3
             case .dash: 2
             case .file: 1
@@ -452,9 +464,12 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 }
             }
             for source in sources {
-                guard !attempt.refreshed.contains(source.key), let check = attempt.checks[source.id],
-                      source.kind != check.source.kind, source.kind != check.media?.kind else { continue }
-                if source.kind == .hls || (source.kind == .dash && check.source.kind == .file) {
+                guard !attempt.refreshed.contains(source.key), let check = attempt.checks[source.id] else { continue }
+                if check.media == nil, check.source.videoID.isEmpty, !source.videoID.isEmpty {
+                    attempt.refreshKinds[source.key] = check.request.kind
+                    attempt.checks[source.id] = nil
+                } else if source.kind != check.source.kind, source.kind != check.media?.kind,
+                          source.kind == .hls || (source.kind == .dash && check.source.kind == .file) {
                     attempt.checks[source.id] = nil
                 }
             }
@@ -476,7 +491,7 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 guard isEligible(source) else { return false }
                 guard let owner, checks[source.id]?.media == nil else { return true }
                 return source.isSameVideo(as: owner) || source.isPreferred(over: owner, attempt: attempt) ||
-                    (source.documentID == owner.documentID && source.videoID.isEmpty && (source.kind != .file || source.key == owner.key))
+                    (source.documentID == owner.documentID && source.videoID.isEmpty && (source.schedulingKind(in: attempt) != .file || source.key == owner.key))
             }
             if let chosen, owner == nil, !chosen.videoID.isEmpty,
                checks[chosen.id] != nil || ranked.allSatisfy({ checks[$0.id]?.media == nil }) {
@@ -528,7 +543,11 @@ final class Sniffer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSW
                 let isRefreshed = attempt.refreshed.contains(sibling.key) || refreshKind != nil
                 let check = checks[sibling.id]
                 var backup = check?.media ?? makeMedia(sibling, cookies: cookies, refreshKind: refreshKind)
-                if check != nil { backup.replaceCookies(cookies) }
+                if check != nil {
+                    backup.replaceCookies(cookies)
+                } else {
+                    backup.formatHint = sibling.schedulingKind(in: attempt)
+                }
                 backup.fetcher = FrameFetcher(webView: webView, frame: sibling.frame, isDirectBackup: backup.fetcher == nil,
                                               backupKind: check?.request.kind ?? backup.kind, isRefreshed: isRefreshed)
                 backup.subtitles = player.captions
